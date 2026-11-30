@@ -53,3 +53,22 @@ class BinaryEventContextTests(OfflineTestCase):
         self.assertIn("A later scheduled resolution time does not extend that event window", prompt)
         self.assertNotIn("assess the remaining opportunity using the scheduled resolution time", prompt)
         self.assertIn("Never use zero or expired days until close as evidence for Yes or No", prompt)
+
+    async def test_existing_trial_end_does_not_imply_separate_release_blocked(self):
+        q = question("japanese_diet").model_copy(update={
+            "question_text": "Will a qualifying public service become available by the deadline?",
+            "resolution_criteria": "Any qualifying public service offered before December 1 counts.",
+            "fine_print": "The existing restricted trial does not itself qualify.",
+            "close_time": NOW + timedelta(hours=3),
+            "scheduled_resolution_time": NOW + timedelta(days=14),
+        })
+        for evidence in (
+            "Synthetic notice: restricted trial A remains unchanged until November 29.",
+            "Synthetic rule: all qualifying public services are prohibited before November 29.",
+        ):
+            prompt = await self.capture(q, evidence)
+            self.assertIn(evidence, prompt)
+            self.assertIn(q.fine_print, prompt)
+            self.assertIn("does not by itself rule out a separate qualifying action or release", prompt)
+            self.assertIn("keep earlier qualifying paths possible without assuming they will occur", prompt)
+            self.assertIn("Preserve explicit restrictions that genuinely apply", prompt)
