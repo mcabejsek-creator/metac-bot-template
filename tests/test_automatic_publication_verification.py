@@ -46,13 +46,39 @@ class PublicationReadbackTests(unittest.TestCase):
             return result
 
     def test_one_authenticated_get_confirms_exact_identity_with_nullable_variants(self):
-        self.assertEqual(self.verify(), {"post_id": 46399, "question_id": 901, "own_forecast_count": 1})
+        self.assertEqual(self.verify(), {"post_id": 46399, "question_id": 901, "own_forecast_count": 1,
+                                        "forecast_at": "2026-11-10T01:00:00.000000Z"})
         self.assertEqual(len(self.calls), 1)
         req, timeout = self.calls[0]
         self.assertEqual(req.method, "GET")
         self.assertEqual(req.full_url, "https://www.metaculus.com/api/posts/46399/")
         self.assertEqual(req.headers["Authorization"], "Token fake-token")
         self.assertEqual(timeout, 15)
+
+    def test_uncertain_timestamp_only_omits_optional_provenance(self):
+        for change in ("missing", "naive", "bool", "nan", "different_latest", "multiple",
+                       "other_author", "other_latest_author", "ended"):
+            with self.subTest(change=change):
+                payload = copy.deepcopy(self.payload)
+                own = payload["question"]["my_forecasts"]
+                if change == "missing": own["history"][0].pop("start_time")
+                elif change == "naive": own["history"][0]["start_time"] = "2026-11-10T01:00:00"
+                elif change == "bool": own["history"][0]["start_time"] = True
+                elif change == "nan": own["history"][0]["start_time"] = float("nan")
+                elif change == "different_latest": own["latest"]["start_time"] += 1
+                elif change == "multiple": own["history"].append(dict(own["history"][0]))
+                elif change == "other_author": own["history"][0]["author_id"] = 2
+                elif change == "other_latest_author": own["latest"]["author_id"] = 2
+                elif change == "ended": own["history"][0]["end_time"] = 1794272401
+                evidence = self.verify(payload)
+                self.assertNotIn("forecast_at", evidence)
+                self.assertGreater(evidence["own_forecast_count"], 0)
+
+    def test_aware_iso_timestamp_and_expected_author_are_preserved_exactly(self):
+        own = self.payload["question"]["my_forecasts"]
+        for record in (own["history"][0], own["latest"]):
+            record.update(start_time="2026-11-11T01:14:49.330429+01:00", author_id=307558)
+        self.assertEqual(self.verify()["forecast_at"], "2026-11-11T00:14:49.330429Z")
 
     def test_mismatched_post_question_or_history_is_rejected(self):
         for location in ("post", "question", "history"):

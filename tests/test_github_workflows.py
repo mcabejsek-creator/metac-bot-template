@@ -260,6 +260,8 @@ class ActionsConfigurationTests(OfflineTestCase):
         self.assertEqual(workflow["on"]["schedule"], [{"cron": "43 7 * * *"}])
         self.assertEqual(workflow["on"]["push"]["branches"], ["main"])
         expected_paths = {"resolved_forecast_review.py", "tests/test_resolved_forecast_review.py", "tools/review_bot_health.py",
+                          "forecast_provenance.py", "forecast_provenance_store.py", "docs/forecast_provenance.json",
+                          "tests/test_forecast_provenance.py", "tests/test_forecast_provenance_store.py",
                           "tests/test_review_bot_health.py", ".github/workflows/review_bot.yaml"}
         self.assertEqual(set(workflow["on"]["push"]["paths"]), expected_paths)
         self.assertTrue(expected_paths.issubset(self.workflows["offline_bounded_pagination.yaml"]["on"]["pull_request"]["paths"]))
@@ -278,8 +280,9 @@ class ActionsConfigurationTests(OfflineTestCase):
         checks = next(step for step in steps if step.get("id") == "offline_checks")
         evaluation = next(step for step in steps if step.get("name") == "Review forecasts")
         health = next(step for step in steps if step.get("name") == "Review automatic operation")
-        self.assertEqual(evaluation["run"], "python -B resolved_forecast_review.py --output resolved-review.json --summary resolved-review.md")
-        self.assertEqual(evaluation["env"], {"METACULUS_TOKEN": "${{ secrets.METACULUS_TOKEN_V2 }}"})
+        self.assertEqual(evaluation["run"], "python -B resolved_forecast_review.py --runtime-provenance --output resolved-review.json --summary resolved-review.md")
+        self.assertEqual(evaluation["env"], {"METACULUS_TOKEN": "${{ secrets.METACULUS_TOKEN_V2 }}",
+                                             "GITHUB_TOKEN": "${{ github.token }}"})
         self.assertEqual(health["run"], "python -B tools/review_bot_health.py --output bot-health.json --summary bot-health.md")
         self.assertEqual(health["env"], {"GITHUB_TOKEN": "${{ github.token }}"})
         self.assertEqual(health["if"], "${{ always() && !cancelled() && steps.offline_checks.outcome == 'success' }}")
@@ -287,6 +290,9 @@ class ActionsConfigurationTests(OfflineTestCase):
         self.assertLess(steps.index(checks), steps.index(evaluation))
         self.assertLess(steps.index(checks), steps.index(health))
         self.assertIn("test_resolved_forecast_review.py", checks["run"])
+        self.assertIn("test_forecast_provenance.py", checks["run"])
+        # This daily job uses stdlib Python; SDK integration belongs to locked CI.
+        self.assertNotIn("test_forecast_provenance_store.py", checks["run"])
         self.assertIn("test_review_bot_health.py", checks["run"])
         self.assertNotIn("env", checks)
         for step in steps:

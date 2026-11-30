@@ -5,6 +5,8 @@ publication. The caller establishes an empty own history before forecasting.
 """
 
 import json
+from datetime import datetime, timezone
+import math
 import os
 import urllib.error
 import urllib.request
@@ -13,6 +15,37 @@ from runtime_limits import check_blocking_cancelled
 
 
 MAX_RESPONSE_BYTES = 1_000_000
+EXPECTED_AUTHOR_ID = 307558
+
+
+def _forecast_time(value):
+    try:
+        if type(value) in (int, float) and math.isfinite(value):
+            stamp = datetime.fromtimestamp(value, tz=timezone.utc)
+        elif isinstance(value, str):
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        else:
+            return None
+        if stamp.tzinfo is not None and stamp.utcoffset() is not None:
+            return stamp.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    except (ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+def _unique_forecast_time(history, latest):
+    """Optional attribution evidence; missing it never changes verification."""
+    if len(history) != 1 or history[0].get("end_time") is not None:
+        return None
+    for record in (history[0], latest):
+        if record is not None and record.get("author_id") is not None and (
+                type(record["author_id"]) is not int or record["author_id"] != EXPECTED_AUTHOR_ID):
+            return None
+    stamp = _forecast_time(history[0].get("start_time"))
+    if latest is not None and (
+            latest.get("end_time") is not None or _forecast_time(latest.get("start_time")) != stamp):
+        return None
+    return stamp
 
 
 class PublicationVerificationUnavailable(RuntimeError):
@@ -92,4 +125,8 @@ def verify_published_question(question):
     latest = own.get("latest")
     if latest is not None and not _same_question(latest, question_id):
         raise PublicationVerificationUnavailable("Latest own forecast has inconsistent identity")
-    return {"post_id": post_id, "question_id": question_id, "own_forecast_count": len(history)}
+    evidence = {"post_id": post_id, "question_id": question_id, "own_forecast_count": len(history)}
+    forecast_at = _unique_forecast_time(history, latest)
+    if forecast_at is not None:
+        evidence["forecast_at"] = forecast_at
+    return evidence

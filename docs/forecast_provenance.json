@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "repository": "mcabejsek-creator/metac-bot-template",
+  "evidence_basis": "reviewed_own_history_and_original_run",
+  "forecasts": [
+    {
+      "post_id": 46352,
+      "question_id": 46585,
+      "forecast_at": "2026-11-11T00:14:49.330429Z",
+      "source_run_id": 42929449439,
+      "source_job_id": 130224225244,
+      "source_commit_sha": "138fa9ebc456fdae71c6cd6ad2e6a8cc1d6af6fd",
+      "model_id": "openrouter/openai/gpt-4.1",
+      "bot_version": "vrchcab-gpt41-v2"
+    },
+    {
+      "post_id": 46470,
+      "question_id": 46726,
+      "forecast_at": "2026-11-13T09:10:17.924518Z",
+      "source_run_id": 43398681548,
+      "source_commit_sha": "9df4a74111a5b7027faf4e9640f72a4d23d2b3c5",
+      "model_id": "openrouter/openai/gpt-4.1",
+      "bot_version": "vrchcab-gpt41-v3"
+    },
+    {
+      "post_id": 46566,
+      "question_id": 46826,
+      "forecast_at": "2026-11-16T02:36:05.654109Z",
+      "source_run_id": 43792867999,
+      "source_job_id": 133055046983,
+      "source_commit_sha": "638f5b735492025a28a29483ee641c55763a7538",
+      "model_id": "openrouter/openai/gpt-4.1",
+      "bot_version": "vrchcab-gpt41-v3"
+    },
+    {
+      "post_id": 46576,
+      "question_id": 46836,
+      "forecast_at": "2026-11-16T07:11:42.049589Z",
+      "source_run_id": 43821735326,
+      "source_job_id": 133146144763,
+      "source_commit_sha": "638f5b735492025a28a29483ee641c55763a7538",
+      "model_id": "openrouter/openai/gpt-4.1",
+      "bot_version": "vrchcab-gpt41-v3"
+    },
+    {
+      "post_id": 46605,
+      "question_id": 46865,
+      "forecast_at": "2026-11-17T03:12:31.368743Z",
+      "source_run_id": 44008184823,
+      "source_job_id": 133788515622,
+      "source_commit_sha": "7dc9fd4b17efe0dd98b173491c0c02beb304960d",
+      "model_id": "openrouter/openai/gpt-4.1",
+      "bot_version": "vrchcab-gpt41-v3"
+    }
+  ]
+}
