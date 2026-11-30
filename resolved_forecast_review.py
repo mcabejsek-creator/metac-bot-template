@@ -19,6 +19,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from forecast_provenance import ProvenanceIndex, REPOSITORY, load_manifest, merge_indexes
+
 
 EXPECTED_USER_ID = 307558
 EXPECTED_USERNAME = "Vrchcab"
@@ -243,7 +245,7 @@ def extract_records(posts, *, now=None):
                 "project_id": project_id if type(project_id) is int else None,
                 "forecast_at": _iso(start), "resolved_at": _iso(resolved_at), "spot_scoring_time": _iso(spot),
                 "effective_spot_scoring_time": _iso(effective_spot),
-                "forecast_basis": basis, "cohort": cohort, "official_scores": scores,
+                "forecast_basis": basis, "cohort": cohort, "cohort_basis": "forecast_date_only", "official_scores": scores,
                 "probability_yes": probability, "outcome_yes": outcome, "calibration_excluded": exclusion}
             previous = records.get(question["id"])
             if previous is not None and previous != row:
@@ -330,6 +332,7 @@ def review_candidates(rows, *, now, inventory_complete):
         return {key: row[key] for key in ("post_id", "question_id", "project_id", "question_type",
                                           "forecast_at", "resolved_at", "cohort",
                                           "probability_yes", "outcome_yes")} | {
+            "provenance": row.get("provenance", {"status": "unknown", "reason": "not_supplied"}),
             "spot_peer_score": row["official_scores"]["spot_peer_score"]}
 
     worst = lambda group, limit: [
@@ -349,9 +352,45 @@ def review_candidates(rows, *, now, inventory_complete):
     return result
 
 
-def build_report(posts, *, inventory_complete=True, get_attempts=0, now=None):
+def provenance_summary(records, provenance):
+    """Attribute spot scores only; time-weighted scores may span versions."""
+    groups = defaultdict(list)
+    unknown = []
+    for row in records:
+        evidence = row["provenance"]
+        if evidence["status"] == "matched_exact_evidence":
+            key = tuple(evidence[name] for name in ("source_commit_sha", "model_id", "bot_version", "evidence_basis"))
+            groups[key].append(row)
+        else:
+            unknown.append(row)
+
+    def spot_aggregate(rows):
+        result = _aggregate(rows)
+        result["official_scores"] = {key: value for key, value in result["official_scores"].items()
+                                     if key.startswith("spot_")}
+        return result
+
+    return {"manifest_status": provenance.status, "source_statuses": provenance.source_statuses,
+            "manifest_entries": len(provenance.records), "conflicting_identities": len(provenance.conflicts),
+            "matched_resolved_forecasts": len(records) - len(unknown),
+            "unknown_resolved_forecasts": len(unknown),
+            "matched_by_evidence_basis": dict(Counter(row["provenance"]["evidence_basis"] for row in records
+                                                     if row["provenance"]["status"] == "matched_exact_evidence")),
+            "unknown_reasons": dict(Counter(row["provenance"]["reason"] for row in unknown)),
+            "method": "exact_post_question_forecast_time_match_to_production_evidence",
+            "date_inference_used": False, "causal_model_comparison": False,
+            "by_code_version": [dict(source_commit_sha=sha, model_id=model, bot_version=version, evidence_basis=basis,
+                                     **spot_aggregate(rows))
+                                for (sha, model, version, basis), rows in sorted(groups.items())],
+            "unknown": spot_aggregate(unknown)}
+
+
+def build_report(posts, *, inventory_complete=True, get_attempts=0, now=None, provenance=None):
     now = now or datetime.now(timezone.utc)
     records, skipped = extract_records(posts, now=now)
+    provenance = provenance if provenance is not None else ProvenanceIndex()
+    for row in records:
+        row["provenance"] = provenance.match(row)
     cohorts = {}
     for label in ("before_2026_11_10", "from_2026_11_10"):
         subset = [row for row in records if row["cohort"] == label]
@@ -366,24 +405,51 @@ def build_report(posts, *, inventory_complete=True, get_attempts=0, now=None):
         "paid_requests": 0, "publication_requests": 0, "production_calibration_changed": False,
         "version_boundary_utc": _iso(VERSION_BOUNDARY),
         "version_boundary_is_date_proxy_not_code_attestation": True,
+        "cohort_definition": "forecast_date_periods_only_not_model_or_code_versions",
+        "code_provenance": provenance_summary(records, provenance),
         "metrics_note": "Binary metrics use actual forecasts active at official spot time. Official score totals describe retrieved records, not necessarily an entire leaderboard.",
         "review_candidates": review_candidates(records, now=now, inventory_complete=inventory_complete),
         "all_periods": _aggregate(records), "cohorts": cohorts,
         "by_project": {project: _aggregate(rows) for project, rows in sorted(by_project.items())},
         "excluded_records": skipped}
-    return {"schema_version": 1, "summary": summary, "resolved_records": records}
+    return {"schema_version": 2, "summary": summary, "resolved_records": records}
 
 
 def markdown_summary(summary):
     lines = ["# Vrchcab — resolved forecast review", "", "Read-only; no paid calls, forecasts, or calibration deployment.", "",
              f"Generated: {summary['generated_at']}",
              f"Inventory complete within request bound: {summary['inventory_complete_within_bound']}", "",
+             "## Actual code provenance", ""]
+    provenance = summary["code_provenance"]
+    lines.append(f"Exact evidence matches: {provenance['matched_resolved_forecasts']}; "
+                 f"unknown: {provenance['unknown_resolved_forecasts']}. "
+                 f"Evidence status: {provenance['manifest_status']}.")
+    lines.append("Evidence sources: " + "; ".join(f"{source['source']}={source['status']}"
+                                                for source in provenance["source_statuses"]) + ".")
+    lines.append("A forecast date or a shared bot label cannot establish the code that produced it. "
+                 "Missing evidence stays unknown. Version groups below use only exact forecast matches.")
+    lines += ["", "| Code commit | Bot label | Model | Evidence set | Resolved matches | Spot-peer sum | Binary spot count | Brier ↓ | Log loss ↓ |",
+              "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+    for item in provenance["by_code_version"]:
+        sha = item["source_commit_sha"]
+        score, binary = item["official_scores"]["spot_peer_score"], item["binary_spot_metrics"]
+        evidence_set = ("Selected forensic cases" if item["evidence_basis"] == "reviewed_own_history_and_original_run"
+                        else "Prospective fresh forecasts")
+        lines.append(f"| [{sha[:12]}](https://github.com/{REPOSITORY}/commit/{sha}) | {item['bot_version']} "
+                     f"| {item['model_id']} | {evidence_set} | {item['resolved_forecasted_questions']} | {score['sum']} "
+                     f"| {binary['count']} | {binary['brier']} | {binary['log_loss']} |")
+    if not provenance["by_code_version"]:
+        lines.append("| No attributed forecasts | — | — | — | 0 | — | — | — | — |")
+    lines += ["", "Historical matches are selected forensic cases, not representative model samples. "
+              "Prospective records are shown separately. These are descriptive results for different question sets, not a causal model ranking. "
+              "Time-weighted official scores are omitted from version groups because they may span several forecasts.",
+              "", "## Forecast-date periods (not code versions)", "",
              "| Forecast period | Resolved questions | Official spot-peer count | Spot-peer sum | Binary spot count | Brier ↓ | Log loss ↓ |",
              "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for label, item in summary["cohorts"].items():
         score, binary = item["official_scores"]["spot_peer_score"], item["binary_spot_metrics"]
         lines.append(f"| {label} | {item['resolved_forecasted_questions']} | {score['count']} | {score['sum']} | {binary['count']} | {binary['brier']} | {binary['log_loss']} |")
-    lines += ["", "The 10 November boundary describes forecast dates, not verified code versions. Earlier results do not measure the new research path.",
+    lines += ["", "The 10 November boundary describes forecast dates only. Each period can contain several code/model versions; neither period measures the current research path by itself.",
               "Official score totals cover retrieved own records. Binary Brier/log-loss are unweighted diagnostics, not the official tournament score.", "",
               "## Calibration experiment", ""]
     for label, item in summary["cohorts"].items():
@@ -397,17 +463,20 @@ def markdown_summary(summary):
     else:
         lines.append(f"Resolved with official spot-peer score in past 7 days: {candidates['recent_scored_count']}.")
         lines.append("These are review leads, not proven model mistakes. Cohort is a forecast-date proxy.")
-        lines += ["", "| Group | Post | Question ID | Spot-peer score | Forecast date |",
-                  "| --- | --- | ---: | ---: | --- |"]
+        lines += ["", "| Group | Post | Question ID | Spot-peer score | Forecast date | Code evidence |",
+                  "| --- | --- | ---: | ---: | --- | --- |"]
         for group, label in (("worst_recent", "Recent: lowest peer score"),
                              ("best_recent", "Recent: highest peer score"),
                              ("worst_historical_fallback", "Historical fallback")):
             for item in candidates[group]:
                 url = f"https://www.metaculus.com/questions/{item['post_id']}/"
+                evidence = item["provenance"]
+                code = (f"[{evidence['bot_version']} / {evidence['source_commit_sha'][:12]}]({evidence['source_url']})"
+                        if evidence["status"] == "matched_exact_evidence" else "Unknown")
                 lines.append(f"| {label} | [#{item['post_id']}]({url}) | {item['question_id']} "
-                             f"| {item['spot_peer_score']:.3f} | {item['forecast_at'][:10]} |")
+                             f"| {item['spot_peer_score']:.3f} | {item['forecast_at'][:10]} | {code} |")
         if not any(candidates[group] for group in ("worst_recent", "best_recent", "worst_historical_fallback")):
-            lines.append("| No scored candidates yet | — | — | — | — |")
+            lines.append("| No scored candidates yet | — | — | — | — | — |")
     lines += ["", "Investigate original reasoning and sources as of forecast time before proposing any generic prompt change."]
     return "\n".join(lines) + "\n"
 
@@ -416,11 +485,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", default="resolved-review.json")
     parser.add_argument("--summary", default="resolved-review.md")
+    parser.add_argument("--provenance", default=str(Path(__file__).parent / "docs" / "forecast_provenance.json"),
+                        help="Exact forecast evidence; missing or invalid evidence remains unknown")
+    parser.add_argument("--runtime-provenance", action="store_true",
+                        help="Read the fixed production evidence ledger with at most one GitHub GET")
     args = parser.parse_args()
     try:
         reader = ResolvedReviewReader(os.environ.get("METACULUS_TOKEN", ""))
         posts, complete = reader.read()
-        report = build_report(posts, inventory_complete=complete, get_attempts=reader.get_attempts)
+        provenance = load_manifest(args.provenance)
+        if args.runtime_provenance:
+            from forecast_provenance_store import read_runtime_provenance
+            provenance = merge_indexes(provenance, read_runtime_provenance())
+        report = build_report(posts, inventory_complete=complete, get_attempts=reader.get_attempts,
+                              provenance=provenance)
         text = markdown_summary(report["summary"])
         Path(args.output).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         Path(args.summary).write_text(text, encoding="utf-8")

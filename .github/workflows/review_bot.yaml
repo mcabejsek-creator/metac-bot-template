@@ -13,6 +13,11 @@ on:
     branches: [main]
     paths:
       - "resolved_forecast_review.py"
+      - "forecast_provenance.py"
+      - "forecast_provenance_store.py"
+      - "docs/forecast_provenance.json"
+      - "tests/test_forecast_provenance.py"
+      - "tests/test_forecast_provenance_store.py"
       - "tests/test_resolved_forecast_review.py"
       - "tools/review_bot_health.py"
       - "tests/test_review_bot_health.py"
@@ -46,11 +51,13 @@ jobs:
         id: offline_checks
         run: |
           python -B -m unittest discover -s tests -p test_resolved_forecast_review.py
+          python -B -m unittest discover -s tests -p test_forecast_provenance.py
           python -B -m unittest discover -s tests -p test_review_bot_health.py
       - name: Review forecasts
-        run: python -B resolved_forecast_review.py --output resolved-review.json --summary resolved-review.md
+        run: python -B resolved_forecast_review.py --runtime-provenance --output resolved-review.json --summary resolved-review.md
         env:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN_V2 }}
+          GITHUB_TOKEN: ${{ github.token }}
       - name: Review automatic operation
         if: ${{ always() && !cancelled() && steps.offline_checks.outcome == 'success' }}
         run: python -B tools/review_bot_health.py --output bot-health.json --summary bot-health.md

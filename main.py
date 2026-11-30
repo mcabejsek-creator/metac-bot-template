@@ -529,6 +529,7 @@ Respect all hard logical bounds implied by the current state and the resolution 
           Before answering you write:
 (a) State the exact remaining days until close and until scheduled resolution from the authoritative values above.
 (b) Determine whether a literal "nothing changed" outcome is meaningful for this resolution metric. If the current observed state can directly be carried forward to the resolved value, calculate that value. If the question concerns a future period or quantity that does not yet exist, state that no literal "nothing changed" outcome is defined; instead identify the closest compatible observed benchmark without treating it as the future resolved value and without extrapolating a trend. An observed benchmark must be an actual realized value from the resolution source, or from an explicitly equivalent source using the same definition and methodology. Never call a forecast, projection, estimate, scenario, target, or differently defined metric an observed benchmark. If no compatible observed benchmark exists, state that clearly.
+Reason about the precision of the resolution metric itself. Integer counts or price ticks of component observations do not impose the same grid on a published aggregate, average, rate, or index. Check any claimed step size against the supplied observations, preserve the series' units and precision, and respect genuine integer or quantization constraints established for that metric by the criteria or source. Reporting precision alone does not determine predictive uncertainty.
 
 (c) First determine whether any true hard lower or upper bound exists. A hard bound exists only if it is logically or mathematically impossible for the resolved value to cross it given the resolution criteria and current observed state. Historical values, creator-provided likely ranges, forecasts, estimates, past minima or maxima, and recent observations are not hard bounds by themselves. For a cumulative total measured over a period already in progress, any already realized amount that is part of the final resolution total is a true hard lower bound unless the resolution source can revise that amount downward. A partial-period cumulative value is not merely a benchmark; it is a lower bound on the final cumulative total. If no true hard bound exists, explicitly state that no hard bound is established and do not constrain the forecast percentiles by one.
 For cumulative metrics, any already-realized confirmed cumulative value is a hard lower bound unless the resolution criteria explicitly allow the value to be revised downward; never place any forecast percentile below that confirmed minimum.
@@ -1077,6 +1078,17 @@ async def forecast_for_mode(template_bot, run_mode, *, first_live_post_id=None, 
                         )
                         logger.info("Automatic Metaculus publication verified: %s", evidence)
                         record_verified_publication(evidence)
+                        # Optional measurement runs only after confirmed publication.
+                        # Its failure must not turn a completed forecast into a retry.
+                        try:
+                            from forecast_provenance_store import record_automatic_provenance
+                            provenance = await template_bot._run_blocking(
+                                record_automatic_provenance, template_bot, report, evidence,
+                                _timeout=25,
+                            )
+                            logger.info("Automatic forecast provenance: %s", provenance)
+                        except Exception:
+                            logger.warning("Automatic forecast provenance unavailable; publication remains verified")
                 return reports
             finally:
                 if automatic_one or first_live_post_id is not None:
@@ -1121,6 +1133,13 @@ def build_template_bot(*, automatic_one=False):
         bot.research_reports_per_question = 1
         bot._llms["researcher"] = "perplexity-search"
         bot._llms["default"] = build_automatic_model()
+        try:
+            from forecast_provenance_store import enable_automatic_provenance
+            enable_automatic_provenance(
+                bot, model_id=AUTOMATIC_MODEL_ID, bot_version=AUTOMATIC_MODEL_VERSION,
+            )
+        except Exception:
+            logger.warning("Automatic forecast provenance initialization unavailable")
         logger.info("Automatic forecast configuration: version=%s model=%s reports=1 estimates=3",
                     AUTOMATIC_MODEL_VERSION, AUTOMATIC_MODEL_ID)
     return bot

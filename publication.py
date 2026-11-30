@@ -324,6 +324,14 @@ class SafePublicationMixin:
         if saved is None:
             with self.metaculus_client.capture() as operations:
                 report = await super()._run_individual_question(question)
+            try:
+                from forecast_provenance_store import remember_fresh_report
+                remember_fresh_report(self, report)
+            except Exception:
+                # Optional provenance cannot stop or alter publication. Only
+                # this fresh object can later receive a generation receipt;
+                # restored reports and losing prepare races cannot match it.
+                pass
             validate_plan(question, report, operations)
             key, saved, created = await self._publication_call(self._publication_store.prepare_for_run,
                 requested_key, report.model_dump_json(exclude_computed_fields=True, serialize_as_any=True), operations, skip_previous, require_saved)
