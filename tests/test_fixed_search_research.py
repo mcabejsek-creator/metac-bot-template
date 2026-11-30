@@ -353,6 +353,9 @@ class HelperTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("document filing/release date", prompts[0])
         self.assertIn("reporting period or treat a record released after forecast time", prompts[-1])
         self.assertIn("identity or contemporaneous publication", prompts[-1])
+        for synthesis in (prompts[1], prompts[3]):
+            self.assertIn("not proof that a separate qualifying action", synthesis)
+            self.assertIn("preserve any explicit restriction that genuinely applies", synthesis)
         self.assertEqual(len(prompts), 4)  # Two planners and two sponsored syntheses.
 
     async def test_fact_check_can_verify_original_values_even_after_cached_restart(self):
