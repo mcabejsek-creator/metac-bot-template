@@ -90,7 +90,7 @@ class ActionsConfigurationTests(OfflineTestCase):
 
     def test_automatic_publisher_has_recurring_trigger_and_fixed_research_path(self):
         workflow = self.workflows["run_bot_automatic.yaml"]
-        self.assertEqual(workflow["on"]["schedule"], [{"cron": "7,22,37,52 * * * *"}])
+        self.assertEqual(workflow["on"]["schedule"], [{"cron": "8,23,38,53 * * * *"}])
         self.assertIn("automatic_model.py", workflow["on"]["push"]["paths"])
         job = workflow["jobs"]["forecast_job"]
         self.assertIn("github.ref == 'refs/heads/main'", job["if"])
