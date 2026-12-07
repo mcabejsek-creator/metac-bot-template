@@ -90,8 +90,7 @@ class ActionsConfigurationTests(OfflineTestCase):
 
     def test_automatic_publisher_has_recurring_trigger_and_fixed_research_path(self):
         workflow = self.workflows["run_bot_automatic.yaml"]
-        self.assertIn("schedule", workflow["on"])
-        self.assertTrue(workflow["on"]["schedule"])
+        self.assertEqual(workflow["on"]["schedule"], [{"cron": "7,22,37,52 * * * *"}])
         self.assertIn("automatic_model.py", workflow["on"]["push"]["paths"])
         job = workflow["jobs"]["forecast_job"]
         self.assertIn("github.ref == 'refs/heads/main'", job["if"])
@@ -175,9 +174,9 @@ class ActionsConfigurationTests(OfflineTestCase):
         self.assertIn("tests.test_shadow_dispatch", next(s for s in steps if s.get("id") == "offline_checks")["run"])
         self.assertIn("tools/dispatch_shadow.py", workflow["on"]["push"]["paths"])
 
-    def test_both_shadow_triggers_share_one_scoped_worker_and_ledger_lock(self):
+    def test_expired_shadow_pilot_is_dispatch_only_with_existing_worker_and_ledger_lock(self):
         workflow = self.workflows["openai_shadow.yaml"]
-        self.assertEqual(set(workflow["on"]), {"workflow_dispatch", "workflow_run"})
+        self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
         inputs = workflow["on"]["workflow_dispatch"]["inputs"]
         self.assertEqual(set(inputs), {"source_run_id"})
         self.assertEqual(inputs["source_run_id"]["type"], "string")
@@ -186,7 +185,7 @@ class ActionsConfigurationTests(OfflineTestCase):
         self.assertEqual(workflow["concurrency"], {"group": "vrchcab-shadow-sol-20261117-${{ github.repository }}", "cancel-in-progress": "false"})
         job = workflow["jobs"]["shadow"]
         for guard in ("github.run_attempt == 1", "github.ref == 'refs/heads/main'",
-                      "github.event_name == 'workflow_dispatch'", "github.event_name == 'workflow_run'"):
+                      "github.event_name == 'workflow_dispatch'"):
             self.assertIn(guard, job["if"])
         infer = next(s for s in job["steps"] if s.get("run", "").endswith("shadow_runner.py infer"))
         self.assertEqual(infer["env"], {"VRCHCAB_OPENAI_TEST_KEY": "${{ secrets.VRCHCAB_OPENAI_TEST_KEY }}"})

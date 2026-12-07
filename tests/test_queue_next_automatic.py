@@ -1,13 +1,16 @@
 """Deterministic successor dispatch; no network, credentials, or real waits."""
 
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+import io
 import json
 import unittest
 import urllib.error
+from unittest.mock import patch
 
 from tools.queue_next_automatic import (
     GitHub, INTERVAL_SECONDS, QueueNextError, REPOSITORY, ROOT, WORKFLOW,
-    WORKFLOW_PATH, _NoRedirect, queue_next,
+    WORKFLOW_PATH, _NoRedirect, main, queue_next,
 )
 
 
@@ -19,6 +22,7 @@ def environment(event="workflow_dispatch"):
             "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1",
             "GITHUB_RUN_ID": "200", "GITHUB_SHA": "a" * 40,
             "GITHUB_EVENT_NAME": event,
+            "VRCHCAB_BOT_OUTCOME": "success", "VRCHCAB_VERIFIED_FORECASTS": "1",
             "GITHUB_WORKFLOW_REF": REPOSITORY + "/" + WORKFLOW_PATH + "@refs/heads/main"}
 
 
@@ -37,6 +41,7 @@ class FakeGitHub:
         self.newer = [] if newer is None else newer
         self.own_runs = [] if own_runs is None else list(own_runs)
         self.reads = 0
+        self.inventory_reads = 0
         self.posts = 0
         self.error = None
 
@@ -48,6 +53,7 @@ class FakeGitHub:
         return self.current
 
     def workflow_runs(self):
+        self.inventory_reads += 1
         return {"workflow_runs": self.newer}
 
     def dispatch(self):
@@ -57,34 +63,53 @@ class FakeGitHub:
 
 
 class QueueNextTests(unittest.TestCase):
-    def test_regular_cadence_wait_is_bounded_and_push_bootstraps_immediately(self):
-        for event, elapsed, expected_wait in (("schedule", 120, 780),
-                ("workflow_dispatch", 0, 900), ("workflow_dispatch", 1500, 0),
-                ("push", 20, 0)):
+    def test_verified_forecast_requests_one_successor_without_idle_wait_for_each_event(self):
+        for event, elapsed in (("schedule", 120), ("workflow_dispatch", 0),
+                ("workflow_dispatch", 1500), ("push", 20)):
             with self.subTest(event=event, elapsed=elapsed):
                 fake, waits = FakeGitHub(event=event), []
                 result = queue_next(environment(event), api=fake,
                     now=lambda: NOW + timedelta(seconds=elapsed), sleep=waits.append)
-                self.assertEqual(sum(waits), expected_wait)
-                self.assertTrue(all(0 < delay <= 30 for delay in waits))
+                self.assertEqual(waits, [])
                 self.assertEqual(fake.reads, 2)
+                self.assertEqual(fake.inventory_reads, 1)
                 self.assertEqual(fake.posts, 1)
                 self.assertEqual(result["status"], "one_successor_requested")
                 self.assertEqual(result["cadence_seconds"], INTERVAL_SECONDS)
+                self.assertIs(result["immediate_after_verified_forecast"], True)
 
-    def test_only_verified_success_drains_the_backlog_without_idle_wait(self):
-        for outcome, count, expected_wait in (("success", "1", 0),
-                ("success", "0", 780), ("failure", "1", 780),
-                ("cancelled", "1", 780), ("success", "2", 780),
-                ("success", "true", 780)):
-            with self.subTest(outcome=outcome, count=count):
-                env, fake, waits = environment(), FakeGitHub(), []
-                env.update(VRCHCAB_BOT_OUTCOME=outcome, VRCHCAB_VERIFIED_FORECASTS=count)
-                result = queue_next(env, api=fake,
-                    now=lambda: NOW + timedelta(seconds=120), sleep=waits.append)
-                self.assertEqual(sum(waits), expected_wait)
-                self.assertEqual(fake.posts, 1)
-                self.assertEqual(result["immediate_after_verified_forecast"], expected_wait == 0)
+    def test_idle_failed_or_uncertain_pass_never_waits_reads_or_dispatches_even_on_push(self):
+        for event in ("schedule", "workflow_dispatch", "push"):
+            for outcome, count in ((None, None), (None, "1"), ("success", None),
+                    ("success", "0"), ("failure", "0"), ("failure", "1"),
+                    ("cancelled", "1"), ("uncertain", "1"), ("success", "2"),
+                    ("success", "true"), ("success", "01"), ("success", "")):
+                with self.subTest(event=event, outcome=outcome, count=count):
+                    env, waits = environment(event), []
+                    fake = FakeGitHub(event=event, own_runs=[record(event, status="queued")])
+                    for key, value in (("VRCHCAB_BOT_OUTCOME", outcome),
+                                       ("VRCHCAB_VERIFIED_FORECASTS", count)):
+                        if value is None:
+                            env.pop(key)
+                        else:
+                            env[key] = value
+                    result = queue_next(env, api=fake, now=lambda: NOW, sleep=waits.append)
+                    self.assertEqual(result, {"status": "native_schedule_only",
+                                              "cadence_seconds": INTERVAL_SECONDS})
+                    self.assertEqual(waits, [])
+                    self.assertEqual(fake.reads, 0)
+                    self.assertEqual(fake.inventory_reads, 0)
+                    self.assertEqual(fake.posts, 0)
+
+    def test_noop_cli_completes_successfully_without_constructing_a_client_or_token(self):
+        for outcome in ("success", "failure"):
+            env = dict(environment(), VRCHCAB_BOT_OUTCOME=outcome, VRCHCAB_VERIFIED_FORECASTS="0")
+            output = io.StringIO()
+            with self.subTest(outcome=outcome), patch.dict("os.environ", env, clear=True), \
+                    patch("tools.queue_next_automatic.GitHub") as client, redirect_stdout(output):
+                self.assertEqual(main(), 0)
+                client.assert_not_called()
+            self.assertEqual(json.loads(output.getvalue())["status"], "native_schedule_only")
 
     def test_newer_same_workflow_first_main_run_takes_over(self):
         for state in ("queued", "in_progress", "pending"):
@@ -111,11 +136,12 @@ class QueueNextTests(unittest.TestCase):
                 queue_next(env, api=fake, now=lambda: NOW, sleep=lambda _: None)
             self.assertEqual(fake.reads, 0)
             self.assertEqual(fake.posts, 0)
-        fake = FakeGitHub()
-        def cancel(_seconds):
-            fake.current = record(status="completed", conclusion="cancelled")
+        fake = FakeGitHub(own_runs=[record(), record(status="completed", conclusion="cancelled")])
+        waits = []
         with self.assertRaises(QueueNextError):
-            queue_next(environment(), api=fake, now=lambda: NOW, sleep=cancel)
+            queue_next(environment(), api=fake, now=lambda: NOW, sleep=waits.append)
+        self.assertEqual(fake.reads, 2)
+        self.assertEqual(waits, [])
         self.assertEqual(fake.posts, 0)
 
     def test_pending_status_can_become_running_at_either_validation(self):
@@ -163,7 +189,7 @@ class QueueNextTests(unittest.TestCase):
                 self.assertEqual(waits, [])
                 self.assertEqual(fake.posts, 0)
 
-    def test_workflow_identity_is_pinned_across_status_polls_and_idle_wait(self):
+    def test_workflow_identity_is_pinned_across_status_polls_and_recheck(self):
         cases = (([record(status="queued"), record(workflow_id=888)], [5]),
                  ([record(), record(status="pending", workflow_id=888)], []),
                  ([record(), record(status="pending"), record(workflow_id=888)], [5]))
