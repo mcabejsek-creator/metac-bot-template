@@ -322,6 +322,61 @@ class HelperTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(storage.state["requests"]), {"10:initial", "10:fact-check"})
         self.assertTrue(all(row["state"] == "complete" for row in storage.state["requests"].values()))
 
+    async def test_fact_check_seeks_and_preserves_material_changes_after_announcement(self):
+        storage, calls, prompts = MemoryStorage(), [], []
+        announcement = {"title": "Original program", "url": "https://example.org/program",
+            "snippet": "Published June 1: the director is scheduled to speak June 25.",
+            "date": "2031-06-01"}
+        change = {"title": "Board notice", "url": "https://example.org/notice",
+            "snippet": "Published June 10: the named director has resigned. The notice does not address the speech.",
+            "date": "2031-06-10"}
+        responses = iter([{"id": "initial", "results": [announcement]},
+                          {"id": "check", "results": [change]}])
+        planned = [["director June 25 program", "conference history"],
+                   ["director resignation cancellation replacement June 25", "current program update"]]
+        final = "The original program names the director, but the later resignation creates uncertainty; it does not prove cancellation."
+        answers = iter([json.dumps(planned[0]), "Draft: the original program confirms participation.",
+                        json.dumps(planned[1]), final])
+
+        def transport(queries, key):
+            calls.append(queries)
+            return copy.deepcopy(next(responses))
+
+        client = FixedSearchClient(storage, "fake-key", clock=lambda: NOW, transport=transport)
+
+        class Model:
+            async def invoke(self, prompt):
+                prompts.append(prompt)
+                return next(answers)
+
+        class Bot:
+            _fixed_search_client = client
+            def get_llm(self, purpose):
+                if purpose != "default":
+                    raise AssertionError("Only sponsored default may synthesize")
+                return Model()
+            async def _run_blocking(self, function, *args, _timeout=None):
+                return function(*args)
+
+        question = "As of 2031-06-12, will the named director speak on June 25?"
+        result = await fixed_search_research(Bot(), types.SimpleNamespace(id_of_post=10), question)
+        self.assertEqual(result, final)
+        self.assertEqual(calls, planned)
+        self.assertEqual(len(prompts), 4)
+        self.assertEqual(client.remaining_usd(), Decimal("4.990"))
+        self.assertIn("later dated changes, cancellations, replacements", prompts[2])
+        self.assertIn("rather than only reconfirming the original announcement", prompts[2])
+        self.assertIn("Draft: the original program confirms participation.", prompts[2])
+        for synthesis in (prompts[1], prompts[3]):
+            self.assertIn("A still-visible announcement may be stale", synthesis)
+            self.assertIn("a role change alone does not establish cancellation or nonparticipation", synthesis)
+            self.assertIn("state that uncertainty instead of treating the old schedule as reaffirmed", synthesis)
+        evidence = json.loads(prompts[-1].split("\n\n")[-1])
+        self.assertEqual(evidence["searches"][0]["evidence"]["sources"], [announcement])
+        self.assertEqual(evidence["searches"][1]["evidence"]["sources"], [change])
+        self.assertEqual(set(storage.state["requests"]), {"10:initial", "10:fact-check"})
+        self.assertTrue(all(row["state"] == "complete" for row in storage.state["requests"].values()))
+
     async def test_two_searches_and_sponsored_synthesis(self):
         storage, calls, prompts = MemoryStorage(), [], []
         client = FixedSearchClient(storage, "fake-key", clock=lambda: NOW,
