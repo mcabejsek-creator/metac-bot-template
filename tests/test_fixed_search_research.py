@@ -353,6 +353,15 @@ class HelperTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("document filing/release date", prompts[0])
         self.assertIn("reporting period or treat a record released after forecast time", prompts[-1])
         self.assertIn("identity or contemporaneous publication", prompts[-1])
+        for planner in (prompts[0], prompts[2]):
+            self.assertIn("earlier projections paired with their subsequently reported actuals", planner)
+            self.assertIn("same metric and comparable horizon", planner)
+        for synthesis in (prompts[1], prompts[3]):
+            self.assertIn("A guidance range or point projection is not a predictive interval", synthesis)
+            self.assertIn("actuals known as of forecast time", synthesis)
+            self.assertIn("using the same metric and units", synthesis)
+            self.assertIn("preserve the direction and magnitude of observed forecast errors", synthesis)
+            self.assertIn("If those pairs are missing, do not claim a historical tendency", synthesis)
         for synthesis in (prompts[1], prompts[3]):
             self.assertIn("not proof that a separate qualifying action", synthesis)
             self.assertIn("preserve any explicit restriction that genuinely applies", synthesis)
