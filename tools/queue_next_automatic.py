@@ -1,9 +1,10 @@
-"""Queue one successor of the authorized V2 workflow; no forecasts or model calls.
+"""Queue one successor after a verified forecast; no forecasts or model calls.
 
 GitHub explicitly allows GITHUB_TOKEN to trigger workflow_dispatch events.
 The workflow supplies actions:write and the same publication concurrency lock.
-Native cron remains the fallback if this single dispatch attempt fails. Only a
-matching run's pending status is polled briefly; failed requests are not retried.
+Empty, failed and uncertain passes return immediately and leave scheduling to
+native cron. After a verified forecast, only a matching run's pending status is
+polled briefly; failed requests and the single dispatch attempt are not retried.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -145,25 +146,22 @@ def _read_running_own_run(api, run_id, environ, sleep, *, workflow_id=None):
 def queue_next(environ=None, *, api=None, now=None, sleep=time.sleep):
     environ = os.environ if environ is None else environ
     run_id = _context(environ)
+    verified_success = (environ.get("VRCHCAB_BOT_OUTCOME") == "success"
+                        and environ.get("VRCHCAB_VERIFIED_FORECASTS") == "1")
+    if not verified_success:
+        # A successful no-op preserves the completed queue step used by stale
+        # recovery, without holding a runner or requesting another idle pass.
+        return {"status": "native_schedule_only", "cadence_seconds": INTERVAL_SECONDS}
+
     api = api or GitHub(environ.get("GITHUB_TOKEN", ""))
     now = now or (lambda: datetime.now(timezone.utc))
     current, started = _read_running_own_run(api, run_id, environ, sleep)
     moment = now()
     if started > moment + timedelta(seconds=30):
         raise QueueNextError("GitHub run start time is in the future")
-    # Drain simultaneous MiniBench/season questions without an idle delay
-    # after a verified success. Empty/failed/uncertain passes retain the
-    # 15-minute cadence. Every successor still scans and selects at most one.
-    verified_success = (environ.get("VRCHCAB_BOT_OUTCOME") == "success"
-                        and environ.get("VRCHCAB_VERIFIED_FORECASTS") == "1")
-    interval = 0 if environ["GITHUB_EVENT_NAME"] == "push" or verified_success else INTERVAL_SECONDS
-    remaining = min(INTERVAL_SECONDS, max(0, (started + timedelta(seconds=interval) - moment).total_seconds()))
-    while remaining > 0:
-        seconds = min(30, remaining)
-        sleep(seconds)
-        remaining -= seconds
-
-    # Recheck cancellation and identity after the wait, before any dispatch.
+    # Drain simultaneous MiniBench/season questions without an idle delay.
+    # Every successor still scans and selects at most one. Recheck cancellation
+    # and identity before any dispatch, including after a bounded status poll.
     _read_running_own_run(api, run_id, environ, sleep, workflow_id=current["workflow_id"])
     envelope = api.workflow_runs()
     runs = envelope.get("workflow_runs")

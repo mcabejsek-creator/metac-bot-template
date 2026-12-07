@@ -1,4 +1,6 @@
 name: Vrchcab bounded OpenAI shadow comparison
+# The pilot expired on 2026-11-30. Do not start a runner for every production
+# completion; explicit dispatch still reaches the unchanged worker expiry gate.
 on:
   workflow_dispatch:
     inputs:
@@ -6,10 +8,6 @@ on:
         description: First-attempt main production run with a fresh encrypted capture
         required: true
         type: string
-  workflow_run:
-    workflows: [Vrchcab automatic tournament forecasts]
-    types: [completed]
-    branches: [main]
 permissions:
   contents: write
   actions: read
@@ -21,11 +19,7 @@ jobs:
     if: >-
       github.repository == 'mcabejsek-creator/metac-bot-template' &&
       github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'workflow_run' &&
-        github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.head_repository.full_name == github.repository &&
-        github.event.workflow_run.run_attempt == 1))
+      github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

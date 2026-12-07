@@ -4,6 +4,9 @@ This bounded pilot compares the deployed GPT-4.1 three-estimate aggregate with
 one blind GPT-5.6 Sol response (reasoning high) on the same frozen forecast
 prompt. It measures deployed configurations, not equal-compute model capability.
 It never publishes challenger forecasts or promotes a model automatically.
+The pilot expired at **2026-11-30 00:00 UTC**. Its expiry guards continue to
+prevent new captures, automatic dispatches and paid attempts. The completed
+experiment remains available to the read-only accuracy report.
 
 ## Operation
 
@@ -17,19 +20,24 @@ It never publishes challenger forecasts or promotes a model automatically.
 - `openai_shadow.yaml` processes that input in a separate workflow and separate
   concurrency group. The challenger sees frozen evidence and formatting
   instructions, never the baseline answer, rationale, later research or tools.
-- After a verified binary publication and successful encrypted upload, production
-  sends one explicit `workflow_dispatch` with its source run ID. This also works
+- While the pilot was active, after a verified binary publication and encrypted
+  upload, production sent one explicit `workflow_dispatch` with its source run
+  ID. This also works
   for production passes created by the self-queue; their completion did not
   reliably trigger the earlier `workflow_run`-only integration. The worker
   checks the source through GitHub and waits at most thirty seconds for its
-  successful completion before any reservation. The existing `workflow_run`
-  trigger is retained, with the same concurrency lock and durable question
-  deduplication preventing a duplicate paid attempt. A failed or ambiguous
-  dispatch is not retried and does not interrupt the production successor.
+  successful completion before any reservation. The old `workflow_run`
+  trigger has been removed after expiry: it still started dependency installs
+  and offline tests on successful idle production runs before the worker
+  reported `expired_no_model_call`. Explicit `workflow_dispatch` remains
+  available with the same hard expiry, concurrency lock and durable question
+  deduplication. A failed or ambiguous dispatch is not retried and does not
+  interrupt the production successor.
 - The source must be a trusted first-attempt main production run. Stale inputs
   older than fifteen minutes, closed questions and oversized inputs are skipped.
   After a verified publication, the existing production successor starts
-  immediately; ordinary idle passes keep the existing fifteen-minute interval.
+  immediately; empty, failed or uncertain passes return without waiting or
+  self-dispatch and leave the next check to the native fifteen-minute cron.
 - The immutable experiment ID is `sol-shadow-20261117-v1`. Its existing ledger
   is `shadow-ledger.json` on branch `vrchcab-shadow-sol-20261117`. Missing or
   invalid accounting stops inference; it must never be reinitialized to recover

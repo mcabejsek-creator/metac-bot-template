@@ -158,7 +158,7 @@ class PolicyTests(unittest.TestCase):
         root=Path(__file__).resolve().parents[1]/'.github/workflows'
         w=yaml.load((root/'openai_shadow.yaml').read_text(),Loader=yaml.BaseLoader)
         p=yaml.load((root/'run_bot_automatic.yaml').read_text(),Loader=yaml.BaseLoader)
-        self.assertEqual(set(w['on']),{'workflow_run','workflow_dispatch'})
+        self.assertEqual(set(w['on']),{'workflow_dispatch'})
         self.assertNotEqual(w['concurrency']['group'],p['concurrency']['group'])
         steps=w['jobs']['shadow']['steps']
         inference=next(s for s in steps if s.get('run','').endswith('shadow_runner.py infer'))
