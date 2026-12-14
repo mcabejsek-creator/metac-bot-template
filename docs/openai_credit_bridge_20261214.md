@@ -62,6 +62,11 @@ Both tournament inventories complete before any budget initialization. Existing
 question selection and publication receipts remain authoritative. A new check
 before saving a fresh publication plan prevents the SDK from publishing a
 partially generated report after it catches a model or summarizer failure.
+The fresh-report boundary also rejects recorded generation errors, including
+parser-validation exhaustion after otherwise successful HTTP requests. An
+intermediate formatting retry that eventually succeeds is still permitted and
+each of its requests retains its reservation. This extra completeness rule is
+specific to the OpenAI route; existing sponsored-route behavior is unchanged.
 Confirmed or uncertain Metaculus POSTs retain their existing recovery rules.
 
 Known cap/expiry stops produce `funding_paused`, zero new verified forecasts, and
@@ -107,7 +112,7 @@ restart the ended Sol experiment, change Perplexity spending, or purchase credit
 
 ## Offline validation
 
-The prepared candidate passed all **1,151** repository regressions with
+The revised candidate passed all **1,153** repository regressions with
 `python -B -m tests.run --strict-known-bugs`; the report recorded zero failures,
 errors, skipped tests, known failures, or unexpected live attempts. Targeted
 coverage includes actual installed SDK typed parsing, runtime capacity-one
@@ -117,6 +122,11 @@ month boundaries, expiry, partial-report publication rejection, both inventory
 boundaries, and legacy/current health markers. These are implementation checks,
 not evidence of a funded live forecast or improved accuracy. Exact-head hosted
 CI and external review are separate release gates recorded on the pull request.
+The parser-publication regression was observed failing on the original
+candidate, then passing with the report-error guard. It runs the installed SDK
+with one exhausted parser and one surviving estimate while every mocked HTTP
+request completes and remains reserved. A companion test permits a recovered
+formatting retry and confirms frozen-report recovery cannot repeat publication.
 
 ## Pricing and platform references
 
