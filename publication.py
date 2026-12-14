@@ -26,7 +26,9 @@ from publication_journal import (
 from runtime_limits import check_blocking_cancelled
 import question_context
 from question_context import effective_close, utc_date
-from forecast_validation import restore_typed_question, validate_operation, validate_plan
+from forecast_validation import (
+    ForecastValidationError, restore_typed_question, validate_operation, validate_plan,
+)
 
 
 def restore_report(report_type, saved):
@@ -324,6 +326,20 @@ class SafePublicationMixin:
         if saved is None:
             with self.metaculus_client.capture() as operations:
                 report = await super()._run_individual_question(question)
+            bridge = getattr(self, "_openai_bridge", None)
+            if bridge is not None:
+                # The SDK can aggregate surviving estimates or swallow a
+                # summarizer error. A funding/transport failure must not save
+                # and later publish that partly generated report.
+                await self._publication_call(bridge.assert_publishable, question.id_of_post)
+                # Terminal parser validation can fail after every HTTP request
+                # has been acknowledged. The SDK records that failure on the
+                # report while still aggregating surviving estimates; recovered
+                # intermediate formatter retries do not enter report.errors.
+                if report.errors:
+                    raise ForecastValidationError(
+                        "OpenAI bridge report contains generation errors; partial publication refused"
+                    )
             try:
                 from forecast_provenance_store import remember_fresh_report
                 remember_fresh_report(self, report)

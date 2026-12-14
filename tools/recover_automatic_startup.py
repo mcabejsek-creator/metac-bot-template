@@ -28,7 +28,8 @@ WAKE_PATHS = {
     ".github/workflows/review_bot.yaml",
 }
 MAX_BYTES = 5_000_000
-FUNDING_PAUSED_STEP = "Sponsored funding paused"
+FUNDING_PAUSED_STEP = "Forecast funding paused"
+LEGACY_FUNDING_PAUSED_STEP = "Sponsored funding paused"
 ACTIVE = {"queued", "in_progress", "waiting", "pending", "requested"}
 SOURCE_EVENTS = {"push", "schedule", "workflow_dispatch"}
 
@@ -320,9 +321,10 @@ def _safe_finished_job(source, envelope):
         return False
     # A completed process may have deliberately paused before any model or
     # publication work. Never interpret that success as permission to recover.
-    # Old revisions have no marker; ambiguous or duplicate markers fail closed.
+    # Accept a skipped current or legacy marker. Old revisions have no marker;
+    # ambiguous markers, including both names in one job, fail closed.
     paused = [step for step in steps if isinstance(step, dict)
-              and step.get("name") == FUNDING_PAUSED_STEP]
+              and step.get("name") in (FUNDING_PAUSED_STEP, LEGACY_FUNDING_PAUSED_STEP)]
     if (len(paused) > 1 or paused and
             (paused[0].get("status") != "completed" or paused[0].get("conclusion") != "skipped")):
         return False
@@ -351,7 +353,7 @@ def recover_stale(environ=None, *, event=None, api=None, now=None):
     _context(env, ("schedule", "workflow_run"))
     if any(env.get(key) for key in ("METACULUS_TOKEN", "METACULUS_TOKEN_V2",
            "PERPLEXITY_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY",
-           "VRCHCAB_OPENAI_TEST_KEY")):
+           "VRCHCAB_OPENAI_TEST_KEY", "VRCHCAB_OPENAI_BRIDGE_KEY")):
         raise RecoveryUnavailable("Recovery credential isolation failed")
     _wake_event(env, event)
     api = api or GitHub(env.get("GITHUB_TOKEN", ""))

@@ -2,6 +2,8 @@ name: Shadow comparison offline safety
 on:
   pull_request:
     paths:
+      - 'openai_bridge_*.py'
+      - 'tests/test_openai_bridge_*.py'
       - 'shadow_*.py'
       - 'tests/test_shadow*.py'
       - 'tests/test_github_workflows.py'

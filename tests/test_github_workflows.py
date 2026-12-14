@@ -102,7 +102,7 @@ class ActionsConfigurationTests(OfflineTestCase):
         self.assertEqual(step["env"]["GITHUB_TOKEN"], "${{ github.token }}")
         self.assertEqual(step["env"]["METACULUS_TOKEN"], "${{ secrets.METACULUS_TOKEN_V2 }}")
         self.assertEqual(step["env"]["PERPLEXITY_API_KEY"], "${{ secrets.PERPLEXITY_API_KEY }}")
-        self.assertEqual(step["env"]["OPENROUTER_API_KEY"], "${{ secrets.OPENROUTER_API_KEY }}")
+        self.assertEqual(step["env"]["OPENROUTER_API_KEY"], "${{ vars.VRCHCAB_AUTOMATIC_FUNDING_SOURCE != 'openai_credit_bridge' && secrets.OPENROUTER_API_KEY || '' }}")
         self.assertNotIn("PERPLEXITY_VERIFIED_AT_UTC", step["env"])
         self.assertNotIn("PERPLEXITY_MANUAL_RESEARCH_APPROVAL", step["env"])
 
@@ -126,9 +126,39 @@ class ActionsConfigurationTests(OfflineTestCase):
         self.assertEqual(followup["run"].strip(), "python -B tools/queue_next_automatic.py")
         self.assertEqual(followup["env"], {"GITHUB_TOKEN": "${{ github.token }}",
             "VRCHCAB_BOT_OUTCOME": "${{ steps.bot.outcome }}", "VRCHCAB_VERIFIED_FORECASTS": "${{ steps.bot.outputs.verified_forecasts || '0' }}"})
-        for secret in ("METACULUS_TOKEN", "PERPLEXITY_API_KEY", "OPENROUTER_API_KEY"):
+        for secret in ("METACULUS_TOKEN", "PERPLEXITY_API_KEY", "OPENROUTER_API_KEY", "VRCHCAB_OPENAI_BRIDGE_KEY"):
             self.assertNotIn(secret, workflow.get("env", {}))
             self.assertNotIn(secret, job.get("env", {}))
+
+    def test_openai_bridge_is_dormant_and_secret_is_scoped_to_approved_bot_step(self):
+        from openai_bridge_configuration import APPROVAL, BRIDGE_SOURCE, SPONSORED_SOURCE
+        workflow = self.workflows["run_bot_automatic.yaml"]
+        steps = workflow["jobs"]["forecast_job"]["steps"]
+        bot = next(step for step in steps if step.get("id") == "bot")
+        env = bot["env"]
+        self.assertEqual(env["VRCHCAB_AUTOMATIC_FUNDING_SOURCE"],
+                         "${{ vars.VRCHCAB_AUTOMATIC_FUNDING_SOURCE || '" + SPONSORED_SOURCE + "' }}")
+        self.assertEqual(env["VRCHCAB_OPENAI_BRIDGE_APPROVAL"], "${{ vars.VRCHCAB_OPENAI_BRIDGE_APPROVAL }}")
+        self.assertEqual(env["VRCHCAB_OPENAI_BRIDGE_KEY"],
+                         "${{ vars.VRCHCAB_AUTOMATIC_FUNDING_SOURCE == '" + BRIDGE_SOURCE
+                         + "' && vars.VRCHCAB_OPENAI_BRIDGE_APPROVAL == '" + APPROVAL
+                         + "' && secrets.VRCHCAB_OPENAI_BRIDGE_KEY || '' }}")
+        self.assertEqual(env["OPENAI_API_KEY"], "")
+        self.assertNotIn("VRCHCAB_OPENAI_TEST_KEY", str(bot))
+        self.assertNotIn("secrets.OPENAI_API_KEY", str(bot))
+        for name, item in self.workflows.items():
+            if name != "run_bot_automatic.yaml":
+                self.assertNotIn("secrets.VRCHCAB_OPENAI_BRIDGE_KEY", str(item))
+        for step in steps:
+            if step is not bot:
+                self.assertNotIn("secrets.VRCHCAB_OPENAI_BRIDGE_KEY", str(step))
+        checks = next(step for step in steps if step.get("id") == "offline_checks")
+        for suffix in ("budget", "model", "configuration"):
+            self.assertIn("tests.test_openai_bridge_" + suffix, checks["run"])
+            self.assertIn("openai_bridge_" + suffix + ".py", workflow["on"]["push"]["paths"])
+        offline = self.workflows["shadow_offline.yaml"]
+        self.assertIn("openai_bridge_*.py", offline["on"]["pull_request"]["paths"])
+        self.assertIn("tests/test_openai_bridge_*.py", offline["on"]["pull_request"]["paths"])
 
     def test_funding_pause_is_visible_to_readonly_health_and_cannot_queue_successor(self):
         from tools.recover_automatic_startup import FUNDING_PAUSED_STEP as RECOVERY_MARKER
@@ -141,7 +171,7 @@ class ActionsConfigurationTests(OfflineTestCase):
         self.assertEqual(marker["name"], RECOVERY_MARKER)
         self.assertEqual(marker["name"], HEALTH_MARKER)
         self.assertEqual(marker["if"], "${{ steps.bot.outcome == 'success' && steps.bot.outputs.funding_status == 'paused' }}")
-        self.assertEqual(marker["run"], "echo 'Forecasting paused at the sponsored credit reserve; no models or publication requested.'")
+        self.assertEqual(marker["run"], "echo 'New forecasting paused by the configured funding policy; no successor requested.'")
         self.assertNotIn("env", marker)
         self.assertNotIn("${{", marker["run"])
         self.assertEqual(steps.index(marker), steps.index(bot) + 1)

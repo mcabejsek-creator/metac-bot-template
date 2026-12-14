@@ -1,0 +1,148 @@
+# Bounded temporary OpenAI funding route
+
+## Status
+
+Prepared as an inactive candidate. This document and the code do not authorize
+activation, create a key, change account billing, or establish a live balance.
+The deployed default remains Metaculus-sponsored OpenRouter until a separate
+funding approval and deployment are completed.
+
+## Purpose and scope
+
+The sponsored account can pause at its protected USD 5 reserve. An explicitly
+approved temporary OpenAI allocation can use the existing GPT-4.1 forecasting
+model directly, with GPT-4o mini for parsing and summarization. Research still
+uses the existing fixed-price Perplexity Search allocation of USD 5 per rolling
+seven days. Those two allocations are separate.
+
+Changing only the default model would leave paid parser and summarizer requests
+on OpenRouter. In addition, library-level retry settings do not necessarily
+limit the number of HTTP attempts. All three model roles therefore use the same
+narrow direct adapter and persistent reservation manager.
+
+## Fixed policy
+
+- Campaign: `openai-credit-bridge-20261214-v1`.
+- Maximum lifetime conservative reservations: **USD 10.00**.
+- No daily, weekly, monthly, process-restart, or year-change reset.
+- No new request on or after **2027-01-09 00:00 UTC**.
+- GPT-4.1: temperature 0.3, at most 8,192 output tokens.
+- GPT-4o mini auxiliary roles: original default temperature, at most 16,384
+  output tokens, preserving the model's natural output ceiling.
+- Text-only payload, at most 100,000 serialized UTF-8 bytes and 32 messages.
+  Input reservation is serialized bytes plus a 1,024-token framing allowance.
+- Standard service tier, one completion, no tools, streaming, redirects,
+  background jobs, configurable endpoints, SDK retries, or provider fallback.
+- Every actual HTTP POST receives its own acknowledged reservation first.
+  Successful responses record usage but **do not refund** the reservation.
+
+The allowance is deliberately conservative and can run out before actual billed
+usage reaches USD 10. Returned usage is a diagnostic estimate, not an invoice or
+an independent grant-balance observation. No code can identify which particular
+organization credit paid a request merely from its completion response.
+
+## Persistence and failure behavior
+
+The existing global publication concurrency group remains unchanged. The new
+encrypted budget sidecar uses the existing authenticated journal, its encryption
+codec, and conditional GitHub writes. It has a distinct campaign marker and
+never creates or resets the publication journal. A registered missing sidecar,
+malformed policy, price discrepancy, unacknowledged write, or backwards clock
+blocks further model work. Interrupted initialization can only register the
+already existing authenticated sidecar.
+
+An uncertain request remains fully reserved and blocks that post after a
+restart. A process-local latch also stops subsequent calls after an error or
+cancellation. Semantically invalid but completely acknowledged parser responses
+may be retried by the existing formatter; every such new POST is separately
+reserved. Neither SDK retry machinery nor a request-level transport retries a
+possibly billed POST.
+
+Both tournament inventories complete before any budget initialization. Existing
+question selection and publication receipts remain authoritative. A new check
+before saving a fresh publication plan prevents the SDK from publishing a
+partially generated report after it catches a model or summarizer failure.
+The fresh-report boundary also rejects recorded generation errors, including
+parser-validation exhaustion after otherwise successful HTTP requests. An
+intermediate formatting retry that eventually succeeds is still permitted and
+each of its requests retains its reservation. This extra completeness rule is
+specific to the OpenAI route; existing sponsored-route behavior is unchanged.
+Confirmed or uncertain Metaculus POSTs retain their existing recovery rules.
+
+Known cap/expiry stops produce `funding_paused`, zero new verified forecasts, and
+no successor request. Journal, credential, transport, and malformed-response
+failures remain operational errors. Health and recovery recognize both the new
+`Forecast funding paused` marker and the historical `Sponsored funding paused`
+marker. Successful idle runs still do not prove available funding.
+
+## Activation gate
+
+Activation requires all of the following; none is performed by this candidate:
+
+1. Explicit owner approval of this **USD 10 lifetime allocation** and temporary
+   funding-source change.
+2. Current inspection of the intended organization's available grant, expiry,
+   and billing state. Check for other consumers of the shared grant.
+3. A dedicated project/key created through the secure key setup flow. Add a
+   provider-side hard limit when available and verify its actual enforcement
+   setting. An alert is not a hard limit. Never place an admin key in the bot.
+4. Secure installation as `VRCHCAB_OPENAI_BRIDGE_KEY`; never reuse
+   `VRCHCAB_OPENAI_TEST_KEY` or a generic `OPENAI_API_KEY`.
+5. Full offline CI on the exact candidate head and completed external Codex
+   review with no unresolved material findings before deployment.
+6. Configure `VRCHCAB_OPENAI_BRIDGE_ORG_ID` and
+   `VRCHCAB_OPENAI_BRIDGE_PROJECT_ID` to the verified dedicated scope;
+   `VRCHCAB_OPENAI_BRIDGE_APPROVAL=APPROVE_OPENAI_BRIDGE_10_USD_20261214`;
+   `VRCHCAB_AUTOMATIC_FUNDING_SOURCE=openai_credit_bridge`.
+7. Verify the first eligible ordinary run through publication readback, usage
+   receipts and the persistent allowance. No rerun of an uncertain attempt.
+
+Absent configuration defaults to `metaculus_sponsored_openrouter`. Unknown mode,
+missing approval, missing dedicated key/scope, wrong workflow, or attempt > 1
+fails closed. The dedicated key is bound only to the approved `Run bot` step.
+Disabling the bridge is not permission to erase its ledger. Reverting the source
+to the donated account retains its original identity and reserve checks.
+
+## Limits of this change
+
+This funding route does not repair delivery of GitHub scheduled events. Existing
+scheduler evidence and the open support investigation remain separate. It does
+not improve or establish forecast accuracy, change the forecast model family,
+restart the ended Sol experiment, change Perplexity spending, or purchase credit.
+
+## Offline validation
+
+The revised candidate passed all **1,153** repository regressions with
+`python -B -m tests.run --strict-known-bugs`; the report recorded zero failures,
+errors, skipped tests, known failures, or unexpected live attempts. Targeted
+coverage includes actual installed SDK typed parsing, runtime capacity-one
+execution, cancellation before and after transmission, missing reservation and
+completion acknowledgements, encrypted CAS persistence, shared role accounting,
+month boundaries, expiry, partial-report publication rejection, both inventory
+boundaries, and legacy/current health markers. These are implementation checks,
+not evidence of a funded live forecast or improved accuracy. Exact-head hosted
+CI and external review are separate release gates recorded on the pull request.
+The parser-publication regression was observed failing on the original
+candidate, then passing with the report-error guard. It runs the installed SDK
+with one exhausted parser and one surviving estimate while every mocked HTTP
+request completes and remains reserved. A companion test permits a recovered
+formatting retry and confirms frozen-report recovery cannot repeat publication.
+
+## Pricing and platform references
+
+Prices checked against the official model pages on 2026-12-14:
+
+| Model | Input USD / million tokens | Output USD / million tokens |
+|---|---:|---:|
+| GPT-4.1 | 2.00 | 8.00 |
+| GPT-4o mini | 0.15 | 0.60 |
+
+- https://developers.openai.com/api/docs/models/gpt-4.1
+- https://developers.openai.com/api/docs/models/gpt-4o-mini
+- https://developers.openai.com/api/docs/guides/spend-limits
+- https://developers.openai.com/api/docs/guides/chatgpt-api-credits
+- https://developers.openai.com/api/docs/deprecations
+
+Provider hard-limit enforcement can lag and its monthly reset is distinct from
+this code's lifetime allowance. The bridge stops before the verified grant
+expiry and before the documented direct-API shutdown of these model versions.
