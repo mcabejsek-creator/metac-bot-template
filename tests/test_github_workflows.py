@@ -121,6 +121,7 @@ class ActionsConfigurationTests(OfflineTestCase):
         self.assertLess(steps.index(bot), len(steps) - 1)
         self.assertEqual(followup["name"], "Queue next automatic pass")
         self.assertEqual(" ".join(followup["if"].split()), "${{ always() && !cancelled() && steps.offline_checks.outcome == 'success' "
+                         "&& steps.bot.outputs.funding_status != 'paused' "
                          "&& (steps.bot.outcome == 'success' || steps.bot.outcome == 'failure') }}")
         self.assertEqual(followup["run"].strip(), "python -B tools/queue_next_automatic.py")
         self.assertEqual(followup["env"], {"GITHUB_TOKEN": "${{ github.token }}",
@@ -128,6 +129,23 @@ class ActionsConfigurationTests(OfflineTestCase):
         for secret in ("METACULUS_TOKEN", "PERPLEXITY_API_KEY", "OPENROUTER_API_KEY"):
             self.assertNotIn(secret, workflow.get("env", {}))
             self.assertNotIn(secret, job.get("env", {}))
+
+    def test_funding_pause_is_visible_to_readonly_health_and_cannot_queue_successor(self):
+        from tools.recover_automatic_startup import FUNDING_PAUSED_STEP as RECOVERY_MARKER
+        from tools.review_bot_health import FUNDING_PAUSED_STEP as HEALTH_MARKER
+        steps = self.workflows["run_bot_automatic.yaml"]["jobs"]["forecast_job"]["steps"]
+        checks = next(step for step in steps if step.get("id") == "offline_checks")
+        bot = next(step for step in steps if step.get("id") == "bot")
+        marker = next(step for step in steps if step.get("id") == "funding_paused")
+        self.assertIn("tests.test_sponsored_credit_guard", checks["run"])
+        self.assertEqual(marker["name"], RECOVERY_MARKER)
+        self.assertEqual(marker["name"], HEALTH_MARKER)
+        self.assertEqual(marker["if"], "${{ steps.bot.outcome == 'success' && steps.bot.outputs.funding_status == 'paused' }}")
+        self.assertEqual(marker["run"], "echo 'Forecasting paused at the sponsored credit reserve; no models or publication requested.'")
+        self.assertNotIn("env", marker)
+        self.assertNotIn("${{", marker["run"])
+        self.assertEqual(steps.index(marker), steps.index(bot) + 1)
+        self.assertIn("steps.bot.outputs.funding_status != 'paused'", steps[-1]["if"])
 
     def test_stalled_recovery_extends_existing_recovery_without_model_credentials(self):
         workflow = self.workflows["recover_automatic_startup.yaml"]

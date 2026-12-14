@@ -7,7 +7,7 @@ import unittest
 import urllib.error
 
 from tools.recover_automatic_startup import (
-    GitHub, RECOVERY_PATH, REPOSITORY, ROOT, RecoveryUnavailable,
+    FUNDING_PAUSED_STEP, GitHub, RECOVERY_PATH, REPOSITORY, ROOT, RecoveryUnavailable,
     WORKFLOW, WORKFLOW_PATH, _NoRedirect, recover, recover_stale, ACTIVE, WAKE_PATHS, STALE_AFTER,
 )
 
@@ -260,6 +260,36 @@ class StaleRecoveryTests(unittest.TestCase):
         api = StaleGitHub("success")
         self.assertEqual(self.attempt(api)["status"], "one_fresh_automatic_run_requested")
         self.assertEqual(api.posts, 1)
+
+    def test_funding_paused_process_never_recovers_even_if_queue_were_successful(self):
+        for queue_outcome in ("skipped", "success"):
+            api = StaleGitHub("success")
+            steps = api.jobs_result["jobs"][0]["steps"]
+            steps[-1]["conclusion"] = queue_outcome
+            steps.insert(2, {"name": FUNDING_PAUSED_STEP, "number": 8,
+                             "status": "completed", "conclusion": "success"})
+            with self.subTest(queue_outcome=queue_outcome):
+                self.assertEqual(self.attempt(api)["status"], "latest_job_not_safe_for_recovery")
+                self.assertEqual(api.posts, 0)
+                self.assertEqual(api.gets[-1], ("jobs", 200))
+
+    def test_skipped_pause_marker_preserves_recovery_but_ambiguous_marker_blocks(self):
+        for kind in ("skipped", "duplicate", "failed", "incomplete"):
+            api = StaleGitHub("success")
+            steps = api.jobs_result["jobs"][0]["steps"]
+            marker = {"name": FUNDING_PAUSED_STEP, "number": 8,
+                      "status": "completed", "conclusion": "skipped"}
+            steps.insert(2, marker)
+            if kind == "duplicate":
+                steps.insert(3, dict(marker, number=9))
+            elif kind == "failed":
+                marker["conclusion"] = "failure"
+            elif kind == "incomplete":
+                marker.update(status="in_progress", conclusion=None)
+            with self.subTest(kind=kind):
+                self.assertEqual(self.attempt(api)["status"], "one_fresh_automatic_run_requested"
+                                 if kind == "skipped" else "latest_job_not_safe_for_recovery")
+                self.assertEqual(api.posts, 1 if kind == "skipped" else 0)
 
     def test_recent_or_active_or_disabled_blocks(self):
         for kind in ("recent", "active", "disabled", "empty", "cancelled", "rerun"):

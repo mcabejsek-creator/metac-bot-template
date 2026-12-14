@@ -1,19 +1,25 @@
 """Offline-only automatic candidate selection; never runs live Metaculus/models."""
 
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import io
+import json
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from forecasting_tools.data_models.data_organizer import DataOrganizer
 
 from .support import OfflineTestCase, app
 from .test_forecast_validation import api_post
+from .test_sponsored_credit_guard import FAKE_TOKEN, FakeOpener, funded_data
 from automatic_one_selection import (
     MINIMUM_REMAINING, UnsafeAutomaticInventory,
     select_one_automatic_candidate,
 )
+from sponsored_credit_guard import SponsoredReserveReached, verify_sponsored_openrouter_credit
 
 
 NOW = datetime(2026, 11, 8, 11, 0, tzinfo=timezone.utc)
@@ -33,6 +39,24 @@ def atomic(kind="binary", *, post_id=93001, qid=73001, hours_left=5, prior=False
 
 
 class AutomaticOneSelectionTests(OfflineTestCase):
+    def funding_candidate_scan(self, candidate, opener):
+        scans = self.start_patch(patch.object(app, "scan_open_tournament", side_effect=(
+            lambda client, tournament, **kwargs: [candidate] if tournament == 33121 else []
+        )))
+        self.start_patch(patch.object(app, "BoundedPostReader", lambda *_: object()))
+        self.start_patch(patch.object(app, "deduplicate_tournaments", lambda a, b: (a, b)))
+        self.start_patch(patch.object(app, "select_one_automatic_candidate",
+                                      lambda a, b: select_one_automatic_candidate(a, b, now=NOW)))
+        self.start_patch(patch.dict("os.environ", {
+            "OPENROUTER_API_KEY": FAKE_TOKEN,
+            "METACULUS_SPONSORED_KEY_SUFFIX": "9fc",
+            "GITHUB_ACTIONS": "false",
+        }))
+        self.start_patch(patch.object(app, "verify_sponsored_openrouter_credit",
+                                      lambda key, **kwargs: verify_sponsored_openrouter_credit(
+                                          key, opener=opener, **kwargs)))
+        return scans
+
     def fixed_search_client(self, *, blocked=()):
         client = SimpleNamespace(
             preflight=Mock(return_value={"blocked_post_ids": sorted(blocked),
@@ -232,6 +256,84 @@ class AutomaticOneSelectionTests(OfflineTestCase):
         from sponsored_credit_guard import SponsoredCreditUnavailable
         with self.assertRaises(SponsoredCreditUnavailable):
             await app.forecast_for_mode(bot, "tournament", automatic_one=True)
+
+    async def test_verified_low_balance_pauses_before_research_journal_or_publication(self):
+        candidate = atomic(post_id=987, qid=787, hours_left=4)
+        opener = FakeOpener(funded_data(limit_remaining=4.987654))
+        scans = self.funding_candidate_scan(candidate, opener)
+        bot = self.bot(publish_reports_to_metaculus=True)
+        researcher = self.start_patch(patch(
+            "fixed_search_research.FixedSearchClient.from_environment",
+            side_effect=AssertionError("Funding pause must precede paid research setup"),
+        ))
+        journal = self.start_patch(patch.object(
+            bot, "_publication_runtime", side_effect=AssertionError("No journal on funding pause"),
+        ))
+        forecast = self.start_patch(patch.object(
+            bot, "forecast_questions", new=AsyncMock(side_effect=AssertionError("No forecast on funding pause")),
+        ))
+        with tempfile.TemporaryDirectory() as directory:
+            output, summary = Path(directory) / "outputs", Path(directory) / "summary"
+            with patch.dict("os.environ", {"GITHUB_ACTIONS": "true", "GITHUB_OUTPUT": str(output),
+                                            "GITHUB_STEP_SUMMARY": str(summary)}), redirect_stdout(io.StringIO()) as stdout:
+                result = await app.forecast_for_mode(bot, "tournament", automatic_one=True)
+                app.print_run_summary_banner(result, will_publish=True)
+            outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+            self.assertEqual(outputs["funding_status"], "paused")
+            self.assertEqual(outputs["verified_forecasts"], "0")
+            status = json.loads(next(line.removeprefix("AUTOMATIC_RUN_STATUS ")
+                                     for line in stdout.getvalue().splitlines()
+                                     if line.startswith("AUTOMATIC_RUN_STATUS ")))
+            self.assertEqual(status["status"], "funding_paused")
+            self.assertEqual(status["remaining_usd"], "4.987654")
+            self.assertNotIn("No new questions", stdout.getvalue())
+            self.assertIn("No forecasts were produced", stdout.getvalue())
+        self.assertEqual(result, [])
+        self.assertEqual([call.args[1] for call in scans.call_args_list],
+                         [33121, app.MetaculusClient.CURRENT_MINIBENCH_ID])
+        self.assertEqual(len(opener.calls), 1)
+        researcher.assert_not_called()
+        journal.assert_not_called()
+        forecast.assert_not_called()
+        self.assertEqual(bot.metaculus_client.forecasts, [])
+        self.assertEqual(bot.metaculus_client.comments, [])
+
+    async def test_supervised_first_live_still_raises_for_the_same_verified_low_balance(self):
+        candidate = atomic(post_id=988, qid=788, hours_left=4)
+        opener = FakeOpener(funded_data(limit_remaining=4.99))
+        scans = self.funding_candidate_scan(candidate, opener)
+        self.start_patch(patch.object(app, "select_first_live_atomic_question",
+                                      lambda seasonal, mini, post_id: ([candidate], [])))
+        report_pause = self.start_patch(patch.object(app, "record_sponsored_funding_pause"))
+        bot = self.bot()
+        forecast = self.start_patch(patch.object(bot, "forecast_questions", new=AsyncMock()))
+        with self.assertRaises(SponsoredReserveReached):
+            await app.forecast_for_mode(bot, "tournament", first_live_post_id=candidate.id_of_post)
+        self.assertEqual(scans.call_count, 2)
+        self.assertEqual(len(opener.calls), 1)
+        report_pause.assert_not_called()
+        forecast.assert_not_called()
+
+    async def test_later_normal_run_rechecks_funding_and_can_forecast_without_reset(self):
+        candidate = atomic(post_id=989, qid=789, hours_left=4)
+        opener = FakeOpener(funded_data(limit_remaining=4.99))
+        self.funding_candidate_scan(candidate, opener)
+        bot = self.bot()
+        self.fixed_search_client()
+        forecast = self.start_patch(patch.object(bot, "forecast_questions", new=AsyncMock(return_value=[candidate])))
+        with redirect_stdout(io.StringIO()) as paused:
+            self.assertEqual(await app.forecast_for_mode(bot, "tournament", automatic_one=True), [])
+        self.assertIn('"status": "funding_paused"', paused.getvalue())
+        forecast.assert_not_called()
+        self.assertEqual(len(opener.calls), 1)
+        # A separate ordinary pass observes replenished sponsored funds. No
+        # journal reset, account switch or model fallback is needed/attempted.
+        opener.data = funded_data(limit_remaining=6)
+        with redirect_stdout(io.StringIO()) as funded:
+            self.assertEqual(await app.forecast_for_mode(bot, "tournament", automatic_one=True), [candidate])
+        self.assertNotIn("funding_paused", funded.getvalue())
+        self.assertEqual(len(opener.calls), 2)
+        forecast.assert_awaited_once_with([candidate], return_exceptions=True)
 
     async def test_uncertain_first_publication_does_not_starve_next_candidate(self):
         self.start_patch(patch.object(app, "select_one_automatic_candidate",
