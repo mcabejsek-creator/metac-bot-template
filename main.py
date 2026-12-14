@@ -43,7 +43,10 @@ from forecasting_tools import (
 
 from forecasting_tools.data_models.questions import DiscreteQuestion
 from automatic_one_selection import select_one_automatic_candidate
-from sponsored_credit_guard import verify_sponsored_openrouter_credit
+from sponsored_credit_guard import (
+    SponsoredReserveReached, record_sponsored_funding_pause,
+    verify_sponsored_openrouter_credit,
+)
 from publication import SafePublicationMixin
 from runtime_limits import RuntimeLimitsMixin, cancellable_cli
 from research_safety import agent_research, validate_research_text
@@ -1011,12 +1014,21 @@ async def forecast_for_mode(template_bot, run_mode, *, first_live_post_id=None, 
                 # after both complete scans, before any paid model or journal.
                 # Missing or mismatched donated-key identity fails closed.
                 import os
-                await template_bot._run_blocking(
-                    verify_sponsored_openrouter_credit,
-                    os.environ.get("OPENROUTER_API_KEY", ""),
-                    expected_suffix=os.environ.get("METACULUS_SPONSORED_KEY_SUFFIX", ""),
-                    _timeout=30,
-                )
+                try:
+                    await template_bot._run_blocking(
+                        verify_sponsored_openrouter_credit,
+                        os.environ.get("OPENROUTER_API_KEY", ""),
+                        expected_suffix=os.environ.get("METACULUS_SPONSORED_KEY_SUFFIX", ""),
+                        _timeout=30,
+                    )
+                except SponsoredReserveReached as error:
+                    if not automatic_one:
+                        raise
+                    # A verified depleted donation is an explicit funding pause,
+                    # before paid research, journal selection or any forecast.
+                    # Identity, network and malformed-data errors still fail.
+                    record_sponsored_funding_pause(error)
+                    return []
             if automatic_one:
                 from fixed_search_research import FixedSearchClient
                 if template_bot.publish_reports_to_metaculus and (

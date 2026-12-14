@@ -114,7 +114,7 @@ def print_run_summary_banner(
     print(banner)
 
     if not forecast_reports:
-        print("ℹ️   No new questions to forecast on this run.")
+        print("ℹ️   No forecasts were produced on this run. See the run status above.")
         print(banner)
         print()
         return

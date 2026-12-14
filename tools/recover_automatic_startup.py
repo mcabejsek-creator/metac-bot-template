@@ -28,6 +28,7 @@ WAKE_PATHS = {
     ".github/workflows/review_bot.yaml",
 }
 MAX_BYTES = 5_000_000
+FUNDING_PAUSED_STEP = "Sponsored funding paused"
 ACTIVE = {"queued", "in_progress", "waiting", "pending", "requested"}
 SOURCE_EVENTS = {"push", "schedule", "workflow_dispatch"}
 
@@ -316,6 +317,14 @@ def _safe_finished_job(source, envelope):
         return False
     steps = job.get("steps")
     if not isinstance(steps, list):
+        return False
+    # A completed process may have deliberately paused before any model or
+    # publication work. Never interpret that success as permission to recover.
+    # Old revisions have no marker; ambiguous or duplicate markers fail closed.
+    paused = [step for step in steps if isinstance(step, dict)
+              and step.get("name") == FUNDING_PAUSED_STEP]
+    if (len(paused) > 1 or paused and
+            (paused[0].get("status") != "completed" or paused[0].get("conclusion") != "skipped")):
         return False
     expected = {"Offline publication regressions": "success", "Run bot": "success",
                 "Queue next automatic pass": source["conclusion"]}
