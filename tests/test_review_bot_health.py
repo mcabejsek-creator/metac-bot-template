@@ -12,7 +12,7 @@ from unittest.mock import patch
 import urllib.error
 
 from tools.review_bot_health import (
-    FUNDING_PAUSED_STEP, HealthReader, HealthUnavailable, MAX_BYTES, REPOSITORY, REVIEW_PATH,
+    FUNDING_PAUSED_STEP, LEGACY_FUNDING_PAUSED_STEP, HealthReader, HealthUnavailable, MAX_BYTES, REPOSITORY, REVIEW_PATH,
     ROOT, RUNS_URL, WORKFLOW_PATH, WORKFLOW_URL, _NoRedirect, main, review, summarize,
 )
 
@@ -44,16 +44,16 @@ def run(**changes):
     return result
 
 
-def jobs(source=None, *, paused=False, marker=True):
+def jobs(source=None, *, paused=False, marker=True, marker_name=FUNDING_PAUSED_STEP):
     source = run() if source is None else source
     steps = [
         {"name": name, "number": number, "status": "completed", "conclusion": conclusion}
         for name, number, conclusion in (
             ("Offline publication regressions", 6, "success"),
             ("Run bot", 7, "success"),
-            (FUNDING_PAUSED_STEP, 8, "success" if paused else "skipped"),
+            (marker_name, 8, "success" if paused else "skipped"),
             ("Queue next automatic pass", 11, "skipped" if paused else "success"))
-        if marker or name != FUNDING_PAUSED_STEP]
+        if marker or name != marker_name]
     return {"total_count": 1, "jobs": [{
         "run_id": source["id"], "run_attempt": source["run_attempt"],
         "head_sha": source["head_sha"], "head_branch": "main", "name": "forecast_job",
@@ -102,44 +102,80 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(result["last_successful_run"]["run_id"], 123)
 
     def test_known_funding_pause_is_visible_and_does_not_claim_forecasting_recovery(self):
-        opener = Opener(workflow(), {"total_count": 1, "workflow_runs": [run()]}, jobs(paused=True))
-        result = review(environment(), opener=opener, now=NOW)
-        self.assertEqual(result["status"], "funding_paused")
-        self.assertEqual(result["heartbeat_status"], "healthy")
-        self.assertEqual(result["forecasting_availability"], "funding_paused")
-        self.assertEqual(result["funding_evidence"], {"run_id": 123, "run_attempt": 1,
-            "status": "funding_paused", "reason": "sponsored_credit_reserve"})
-        self.assertEqual(result["warnings"], [])
-        self.assertEqual(len(opener.calls), 3)
-        with tempfile.TemporaryDirectory() as directory, patch("tools.review_bot_health.review", return_value=result):
-            output, summary = Path(directory) / "health.json", Path(directory) / "health.md"
-            with redirect_stdout(io.StringIO()) as stream:
-                self.assertEqual(main(["--output", str(output), "--summary", str(summary)]), 0)
-            self.assertEqual(json.loads(output.read_text())["status"], "funding_paused")
-            self.assertIn("forecasting availability", summary.read_text())
-            self.assertIn("not forecasting recovery", stream.getvalue())
+        for marker_name, reason in (("Forecast funding paused", "funding_policy"),
+                                    ("Sponsored funding paused", "sponsored_credit_reserve")):
+            with self.subTest(marker_name=marker_name):
+                opener = Opener(workflow(), {"total_count": 1, "workflow_runs": [run()]},
+                                jobs(paused=True, marker_name=marker_name))
+                result = review(environment(), opener=opener, now=NOW)
+                self.assertEqual(result["status"], "funding_paused")
+                self.assertEqual(result["heartbeat_status"], "healthy")
+                self.assertEqual(result["forecasting_availability"], "funding_paused")
+                self.assertEqual(result["funding_evidence"], {"run_id": 123, "run_attempt": 1,
+                    "status": "funding_paused", "reason": reason})
+                self.assertEqual(result["warnings"], [])
+                self.assertEqual(len(opener.calls), 3)
+                with tempfile.TemporaryDirectory() as directory, patch("tools.review_bot_health.review", return_value=result):
+                    output, summary = Path(directory) / "health.json", Path(directory) / "health.md"
+                    with redirect_stdout(io.StringIO()) as stream:
+                        self.assertEqual(main(["--output", str(output), "--summary", str(summary)]), 0)
+                    self.assertEqual(json.loads(output.read_text())["status"], "funding_paused")
+                    self.assertIn("forecasting availability", summary.read_text())
+                    warning = next(line for line in stream.getvalue().splitlines() if line.startswith("::warning::"))
+                    self.assertIn("not forecasting recovery", warning)
+                    self.assertIn("funding policy", warning)
+                    self.assertNotIn("sponsored", warning)
 
     def test_funding_pause_preserves_independent_heartbeat_failures(self):
         old = (NOW - timedelta(hours=4)).isoformat()
         source = run(created_at=old, updated_at=old, run_started_at=old)
-        opener = Opener(workflow(), {"total_count": 1, "workflow_runs": [source]}, jobs(source, paused=True))
-        result = review(environment(), opener=opener, now=NOW)
-        self.assertEqual(result["status"], "warning")
-        self.assertEqual(result["heartbeat_status"], "warning")
-        self.assertEqual(result["forecasting_availability"], "funding_paused")
-        self.assertIn("no_started_run_within_90_minutes", result["warnings"])
-        self.assertIn("no_successful_run_within_3_hours_in_sample", result["warnings"])
-        with tempfile.TemporaryDirectory() as directory, patch("tools.review_bot_health.review", return_value=result):
-            with redirect_stdout(io.StringIO()):
-                self.assertEqual(main(["--output", str(Path(directory) / "health.json"),
-                                       "--summary", str(Path(directory) / "health.md")]), 1)
+        for marker_name in (FUNDING_PAUSED_STEP, LEGACY_FUNDING_PAUSED_STEP):
+            with self.subTest(marker_name=marker_name):
+                opener = Opener(workflow(), {"total_count": 1, "workflow_runs": [source]},
+                                jobs(source, paused=True, marker_name=marker_name))
+                result = review(environment(), opener=opener, now=NOW)
+                self.assertEqual(result["status"], "warning")
+                self.assertEqual(result["heartbeat_status"], "warning")
+                self.assertEqual(result["forecasting_availability"], "funding_paused")
+                self.assertIn("no_started_run_within_90_minutes", result["warnings"])
+                self.assertIn("no_successful_run_within_3_hours_in_sample", result["warnings"])
+                with tempfile.TemporaryDirectory() as directory, patch("tools.review_bot_health.review", return_value=result):
+                    with redirect_stdout(io.StringIO()):
+                        self.assertEqual(main(["--output", str(Path(directory) / "health.json"),
+                                               "--summary", str(Path(directory) / "health.md")]), 1)
 
     def test_absent_or_skipped_pause_marker_cannot_prove_funds_available(self):
-        for envelope in (jobs(marker=False), jobs()):
+        for envelope in (jobs(marker=False), jobs(), jobs(marker_name=LEGACY_FUNDING_PAUSED_STEP)):
             with self.subTest(marker=envelope):
                 result = review(environment(), opener=Opener(workflow(),
                     {"total_count": 1, "workflow_runs": [run()]}, envelope), now=NOW)
                 self.assertEqual(result["forecasting_availability"], "unknown")
+                self.assertEqual(result["funding_evidence"]["status"], "unknown")
+                self.assertNotIn("reason", result["funding_evidence"])
+
+    def test_mixed_or_duplicate_pause_markers_fail_closed_even_when_skipped(self):
+        for first_name in (FUNDING_PAUSED_STEP, LEGACY_FUNDING_PAUSED_STEP):
+            for other_name in (FUNDING_PAUSED_STEP, LEGACY_FUNDING_PAUSED_STEP):
+                for first_outcome, other_outcome in (("success", "success"), ("success", "skipped"),
+                                                      ("skipped", "success"), ("skipped", "skipped")):
+                    evidence = jobs(paused=first_outcome == "success", marker_name=first_name)
+                    evidence["jobs"][0]["steps"].insert(3, {
+                        "name": other_name, "number": 9, "status": "completed", "conclusion": other_outcome})
+                    opener = Opener(workflow(), {"total_count": 1, "workflow_runs": [run()]}, evidence)
+                    with self.subTest(first=(first_name, first_outcome), other=(other_name, other_outcome)), \
+                            self.assertRaises(HealthUnavailable):
+                        review(environment(), opener=opener, now=NOW)
+                    self.assertEqual(len(opener.calls), 3)
+
+    def test_incomplete_or_failed_current_and_legacy_markers_fail_closed(self):
+        for marker_name in (FUNDING_PAUSED_STEP, LEGACY_FUNDING_PAUSED_STEP):
+            for changes in ({"status": "in_progress"}, {"conclusion": None},
+                            {"conclusion": "failure"}, {"conclusion": "cancelled"}):
+                evidence = jobs(paused=True, marker_name=marker_name)
+                evidence["jobs"][0]["steps"][2].update(changes)
+                with self.subTest(marker_name=marker_name, changes=changes), self.assertRaises(HealthUnavailable):
+                    review(environment(), opener=Opener(workflow(),
+                        {"total_count": 1, "workflow_runs": [run()]}, evidence), now=NOW)
 
     def test_job_identity_and_pause_evidence_fail_closed(self):
         for change in ({"run_id": 124}, {"run_attempt": 2}, {"run_attempt": True},

@@ -965,6 +965,9 @@ async def forecast_for_mode(template_bot, run_mode, *, first_live_post_id=None, 
         raise RuntimeError("Automatic candidate selector flag must be boolean")
     if automatic_one and (first_live_post_id is not None or run_mode != "tournament"):
         raise RuntimeError("Automatic one-question selection is exclusive to tournament mode")
+    bridge = getattr(template_bot, "_openai_bridge", None)
+    if bridge is not None and not automatic_one:
+        raise RuntimeError("The bounded OpenAI bridge is exclusive to automatic tournament mode")
     async with template_bot.run_budget():
         client = MetaculusClient()
         if run_mode == "tournament":
@@ -1008,7 +1011,24 @@ async def forecast_for_mode(template_bot, run_mode, *, first_live_post_id=None, 
                     recovery = await recover_one_comment(template_bot)
                     logger.info("Automatic comment recovery: %s", recovery)
                 return []
-            if automatic_one or first_live_post_id is not None:
+            if bridge is not None:
+                from openai_bridge_configuration import prepare_openai_bridge, record_openai_bridge_pause
+                from openai_bridge_budget import OpenAIBridgeBudgetExhausted, OpenAIBridgeExpired
+                try:
+                    bridge_status = await template_bot._run_blocking(prepare_openai_bridge, bridge, _timeout=180)
+                except (OpenAIBridgeBudgetExhausted, OpenAIBridgeExpired) as error:
+                    record_openai_bridge_pause(error)
+                    return []
+                blocked = set(bridge_status["blocked_post_ids"])
+                automatic_inventories = tuple(
+                    [q for q in batch if q.id_of_post not in blocked]
+                    for batch in automatic_inventories
+                )
+                if blocked:
+                    logger.warning("Automatic OpenAI request quarantine: %s post(s); no retry", len(blocked))
+                if not any(select_one_automatic_candidate(*automatic_inventories)):
+                    return []
+            elif automatic_one or first_live_post_id is not None:
                 # BOTH unattended and explicitly supervised single-post modes
                 # must verify the DONATED OpenRouter key identity and reserve
                 # after both complete scans, before any paid model or journal.
@@ -1043,6 +1063,16 @@ async def forecast_for_mode(template_bot, run_mode, *, first_live_post_id=None, 
                 if not seasonal_questions and not minibench_questions:
                     template_bot._fixed_search_client = None
                     return []
+                if bridge is not None:
+                    try:
+                        await template_bot._run_blocking(
+                            bridge.activate_post, (seasonal_questions + minibench_questions)[0].id_of_post,
+                            _timeout=90,
+                        )
+                    except (OpenAIBridgeBudgetExhausted, OpenAIBridgeExpired) as error:
+                        template_bot._fixed_search_client = None
+                        record_openai_bridge_pause(error)
+                        return []
             if first_live_post_id is not None:
                 # A supervised one-post attempt can cost up to FOUR Agent
                 # requests: 2 independent reports x initial + fact-check.
@@ -1078,6 +1108,14 @@ async def forecast_for_mode(template_bot, run_mode, *, first_live_post_id=None, 
                     if minibench_questions else []
                 )
                 reports = seasonal + minibench
+                if (bridge is not None and reports
+                        and all(isinstance(report, BaseException) for report in reports)
+                        and bridge.known_pause_error is not None):
+                    # The pre-publication bridge hook rejects any partly funded
+                    # report. Only a known allowance/expiry cause becomes a
+                    # pause; transport, journal and response failures stay red.
+                    record_openai_bridge_pause(bridge.known_pause_error)
+                    return []
                 if automatic_one and template_bot.publish_reports_to_metaculus:
                     from automatic_publication_verification import (
                         record_verified_publication, verify_published_question,
@@ -1145,15 +1183,20 @@ def build_template_bot(*, automatic_one=False):
         bot.research_reports_per_question = 1
         bot._llms["researcher"] = "perplexity-search"
         bot._llms["default"] = build_automatic_model()
+        model_id, model_version = AUTOMATIC_MODEL_ID, AUTOMATIC_MODEL_VERSION
+        from openai_bridge_configuration import configure_automatic_bridge
+        if configure_automatic_bridge(bot):
+            from openai_bridge_configuration import MODEL_ID, MODEL_VERSION
+            model_id, model_version = MODEL_ID, MODEL_VERSION
         try:
             from forecast_provenance_store import enable_automatic_provenance
             enable_automatic_provenance(
-                bot, model_id=AUTOMATIC_MODEL_ID, bot_version=AUTOMATIC_MODEL_VERSION,
+                bot, model_id=model_id, bot_version=model_version,
             )
         except Exception:
             logger.warning("Automatic forecast provenance initialization unavailable")
         logger.info("Automatic forecast configuration: version=%s model=%s reports=1 estimates=3",
-                    AUTOMATIC_MODEL_VERSION, AUTOMATIC_MODEL_ID)
+                    model_version, model_id)
     return bot
 
 

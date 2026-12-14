@@ -324,6 +324,12 @@ class SafePublicationMixin:
         if saved is None:
             with self.metaculus_client.capture() as operations:
                 report = await super()._run_individual_question(question)
+            bridge = getattr(self, "_openai_bridge", None)
+            if bridge is not None:
+                # The SDK can aggregate surviving estimates or swallow a
+                # summarizer error. A funding/transport failure must not save
+                # and later publish that partly generated report.
+                await self._publication_call(bridge.assert_publishable, question.id_of_post)
             try:
                 from forecast_provenance_store import remember_fresh_report
                 remember_fresh_report(self, report)

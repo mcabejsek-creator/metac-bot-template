@@ -18,7 +18,8 @@ WORKFLOW_URL = ROOT + "/actions/workflows/run_bot_automatic.yaml"
 RUNS_URL = WORKFLOW_URL + "/runs?branch=main&per_page=100&page=1"
 MAX_GETS = 3
 MAX_BYTES = 5_000_000
-FUNDING_PAUSED_STEP = "Sponsored funding paused"
+FUNDING_PAUSED_STEP = "Forecast funding paused"
+LEGACY_FUNDING_PAUSED_STEP = "Sponsored funding paused"
 ACTIVE_STATES = {"in_progress", "queued", "requested", "waiting", "pending"}
 FAILED_CONCLUSIONS = {"failure", "timed_out", "action_required", "startup_failure", "stale"}
 
@@ -179,7 +180,7 @@ def summarize(workflow, envelope, *, now):
 
 
 def funding_evidence(source, envelope):
-    """Read the fixed pause marker from one exact run attempt, never its logs."""
+    """Read the current or legacy pause marker from one exact run attempt."""
     if not isinstance(envelope, dict):
         raise HealthUnavailable("GitHub health job evidence unavailable")
     jobs, total = envelope.get("jobs"), envelope.get("total_count")
@@ -204,7 +205,7 @@ def funding_evidence(source, envelope):
     if not isinstance(steps, list):
         raise HealthUnavailable("GitHub health production steps unavailable")
     markers = [step for step in steps if isinstance(step, dict)
-               and step.get("name") == FUNDING_PAUSED_STEP]
+               and step.get("name") in (FUNDING_PAUSED_STEP, LEGACY_FUNDING_PAUSED_STEP)]
     if not markers:
         return evidence
     if (len(markers) != 1 or markers[0].get("status") != "completed"
@@ -212,8 +213,9 @@ def funding_evidence(source, envelope):
         raise HealthUnavailable("GitHub funding pause marker is ambiguous")
     if markers[0]["conclusion"] == "skipped":
         return evidence
+    marker_name = markers[0]["name"]
     expected = (("Offline publication regressions", "success"), ("Run bot", "success"),
-                (FUNDING_PAUSED_STEP, "success"), ("Queue next automatic pass", "skipped"))
+                (marker_name, "success"), ("Queue next automatic pass", "skipped"))
     numbers = []
     for name, conclusion in expected:
         matching = [step for step in steps if isinstance(step, dict) and step.get("name") == name]
@@ -224,7 +226,8 @@ def funding_evidence(source, envelope):
         numbers.append(matching[0]["number"])
     if source["run_attempt"] != 1 or numbers != sorted(set(numbers)):
         raise HealthUnavailable("GitHub funding pause step order or attempt differs")
-    evidence.update(status="funding_paused", reason="sponsored_credit_reserve")
+    reason = "sponsored_credit_reserve" if marker_name == LEGACY_FUNDING_PAUSED_STEP else "funding_policy"
+    evidence.update(status="funding_paused", reason=reason)
     return evidence
 
 
@@ -272,7 +275,7 @@ def main(argv=None):
     args.summary.write_text(markdown(result), encoding="utf-8")
     print("BOT_HEALTH_SUMMARY " + json.dumps(result, sort_keys=True))
     if result["status"] == "funding_paused":
-        print("::warning::Forecasting is paused at the sponsored credit reserve; process completion is not forecasting recovery.")
+        print("::warning::Forecasting is paused by its funding policy; process completion is not forecasting recovery.")
     elif result["status"] != "healthy":
         print("::warning::Automatic forecast health needs attention; see the bounded review summary.")
     return 0 if result["status"] in {"healthy", "funding_paused"} else 1
