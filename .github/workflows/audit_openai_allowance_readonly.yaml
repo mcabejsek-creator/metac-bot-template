@@ -1,0 +1,69 @@
+# Explicit read-only inspection; no cron, state initialization or model key.
+name: Vrchcab OpenAI lifetime allowance audit (GET only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never replace a pending publisher in GitHub's single pending concurrency slot.
+# The tool refuses a sidecar that changes between its two authenticated reads.
+concurrency:
+  group: vrchcab-openai-allowance-audit-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    if: >-
+      github.repository == 'mcabejsek-creator/metac-bot-template' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      METACULUS_TOKEN: ""
+      METACULUS_TOKEN_V2: ""
+      GITHUB_TOKEN: ""
+      OPENAI_API_KEY: ""
+      VRCHCAB_OPENAI_BRIDGE_KEY: ""
+      PERPLEXITY_API_KEY: ""
+      OPENROUTER_API_KEY: ""
+      ANTHROPIC_API_KEY: ""
+      ASKNEWS_API_KEY: ""
+      ASKNEWS_CLIENT_ID: ""
+      ASKNEWS_SECRET: ""
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.11"
+      - uses: snok/install-poetry@a783c322200f0519c7926aa6faa857c4e23e9263 # v1.4.2
+        with:
+          virtualenvs-create: true
+          virtualenvs-in-project: true
+      - name: Install locked dependencies without credentials
+        run: poetry install --no-interaction --no-root
+      - name: Offline audit boundary regressions
+        run: poetry run python -B -m unittest tests.test_openai_allowance_audit
+      - name: Audit existing encrypted allowance with at most four GitHub GETs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN_V2 }}
+          METACULUS_PUBLICATION_BACKEND: github
+          METACULUS_PUBLICATION_STATE_BRANCH: metaculus-publication-state
+          METACULUS_PUBLICATION_STATE_PATH: publication.enc
+          METACULUS_PUBLICATION_SCOPE: default-bot
+          VRCHCAB_APPROVE_OPENAI_ALLOWANCE_AUDIT: YES_OPENAI_ALLOWANCE_GITHUB_GET_ONLY
+        run: poetry run python -B tools/audit_openai_allowance_readonly.py --approved-readonly --output openai-allowance-audit.json
+      - name: Save sanitized aggregate evidence only
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: openai-allowance-audit
+          path: openai-allowance-audit.json
+          if-no-files-found: ignore
+          retention-days: 30

@@ -2,10 +2,28 @@
 
 ## Status
 
-Prepared as an inactive candidate. This document and the code do not authorize
-activation, create a key, change account billing, or establish a live balance.
-The deployed default remains Metaculus-sponsored OpenRouter until a separate
-funding approval and deployment are completed.
+Activated under the owner's separate USD 10 promotional-credit approval on
+2026-12-14. PR #70 merged at 20:26:15 UTC as
+`b5c3005413cd4c1be71dbb564227543279dd4ce5`; its tree exactly matches the tested
+and reviewed candidate `67d0417241ed75084ba959c116c51ffb4c0bf4e5`.
+The dedicated project/key and scope/approval variables are installed, and
+`VRCHCAB_AUTOMATIC_FUNDING_SOURCE=openai_credit_bridge` selects this route.
+
+Live runs [#2677](https://github.com/mcabejsek-creator/metac-bot-template/actions/runs/49384748124)
+and [#2678](https://github.com/mcabejsek-creator/metac-bot-template/actions/runs/49385592907)
+each produced one forecast verified by Metaculus readback. The subsequent
+[run #2679](https://github.com/mcabejsek-creator/metac-bot-template/actions/runs/49386601284)
+failed with a generic request error; the publication guard rejected its partial
+report. This demonstrates the safety boundary, not a fully healthy campaign.
+The underlying request/checkpoint cause was not recoverable from that log.
+
+At approximately 20:46 UTC, the provider dashboard showed USD 0.43 billed for
+the dedicated project/key and USD 99.57 remaining from the USD 100 promotion.
+No billing plan or payment method was added. These dated provider observations
+are distinct from the conservative application reservations. The restricted
+Chat Completions key has a configured USD 10 monthly spend limit and expires
+**2027-01-08 20:24:25 UTC**, before the code's campaign cutoff. This document
+does not authorize new keys, credit, personal spending, or renewal.
 
 ## Purpose and scope
 
@@ -75,9 +93,29 @@ failures remain operational errors. Health and recovery recognize both the new
 `Forecast funding paused` marker and the historical `Sponsored funding paused`
 marker. Successful idle runs still do not prove available funding.
 
+## Read-only incident diagnostics
+
+The manual `audit_openai_allowance_readonly.yaml` workflow authenticates the
+existing campaign twice through at most four GitHub Contents GET attempts.
+It prints only aggregate reservations, remaining allocation, completed/unfinished
+counts and a bounded status for the incident post 47095. It never initializes
+state, resets a reservation, exports decrypted rows, calls Metaculus or binds an
+OpenAI key. Missing, invalid or changing state fails closed. Its separate
+concurrency group cannot displace a pending publisher.
+
+Generic model request failures now include only fixed phase and exception-category
+labels. These distinguish reservation, transport and completion-checkpoint errors
+without publishing exception text, URLs, response bodies, prompts or credentials.
+Existing explicit response errors and cancellation behavior are unchanged. The
+same failure latch, single-POST rule and permanent reservation policy still apply.
+These additions improve future evidence; they cannot reconstruct an exception
+discarded by an earlier deployed version. A completed receipt does not prove a
+published forecast, and an unfinished reservation does not prove a billed call.
+
 ## Activation gate
 
-Activation requires all of the following; none is performed by this candidate:
+Activation required all of the following. Preserve these gates for any later
+deployment; the implementation itself does not grant authorization:
 
 1. Explicit owner approval of this **USD 10 lifetime allocation** and temporary
    funding-source change.
@@ -112,7 +150,7 @@ restart the ended Sol experiment, change Perplexity spending, or purchase credit
 
 ## Offline validation
 
-The revised candidate passed all **1,153** repository regressions with
+The original bridge candidate in PR #70 passed all **1,153** repository regressions with
 `python -B -m tests.run --strict-known-bugs`; the report recorded zero failures,
 errors, skipped tests, known failures, or unexpected live attempts. Targeted
 coverage includes actual installed SDK typed parsing, runtime capacity-one

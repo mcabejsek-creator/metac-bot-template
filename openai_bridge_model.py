@@ -21,11 +21,16 @@ from forecasting_tools.ai_models.ai_utils.response_types import TextTokenCostRes
 from forecasting_tools.ai_models.resource_managers.monetary_cost_manager import (
     MonetaryCostManager,
 )
+from forecasting_tools.ai_models.resource_managers.hard_limit_manager import (
+    HardLimitExceededError,
+)
 
 from openai_bridge_budget import (
     OpenAIBridgeBudget,
     OpenAIBridgeBudgetExhausted,
+    OpenAIBridgeBudgetUnavailable,
     OpenAIBridgeExpired,
+    OpenAIBridgeRequestUncertain,
 )
 from runtime_limits import daemon_call
 
@@ -51,6 +56,24 @@ _RESPONSE_MODELS = {
 
 class OpenAiBridgeModelError(RuntimeError):
     """Fixed safe diagnostics only; never include a provider body or key."""
+
+
+def _request_error_category(error: BaseException) -> str:
+    """Classify by known types only; never inspect exception text or context."""
+    for kind, code in (
+        (OpenAIBridgeBudgetExhausted, "budget_exhausted"),
+        (OpenAIBridgeExpired, "authorization_expired"),
+        (OpenAIBridgeRequestUncertain, "ledger_uncertain"),
+        (OpenAIBridgeBudgetUnavailable, "ledger_unavailable"),
+        (HardLimitExceededError, "sdk_cost_limit"),
+        (httpx.TimeoutException, "transport_timeout"),
+        (httpx.TransportError, "transport_error"),
+        (TimeoutError, "deadline_exceeded"),
+        (OSError, "io_error"),
+    ):
+        if isinstance(error, kind):
+            return code
+    return "unexpected_error"
 
 
 def _messages(prompt: Any, system_prompt: str | None) -> list[dict[str, str]]:
@@ -256,30 +279,40 @@ class OpenAiBridgeClient:
     async def request(self, role: str, prompt: Any,
                       system_prompt: str | None = None) -> TextTokenCostResponse:
         handle = None
+        phase = "queue"
         try:
             async with self._call_lock:
                 if self._failed or self._post_id is None:
                     raise OpenAiBridgeModelError("openai_bridge_no_active_post")
                 self._pending += 1
                 try:
+                    phase = "payload"
                     raw, model, input_bound, output_limit = _payload(role, prompt, system_prompt)
+                    phase = "cost_preflight"
                     MonetaryCostManager.raise_error_if_limit_would_be_reached()
+                    phase = "reserve"
                     handle = await self._ledger_call(
                         self.budget.reserve, self._post_id, hashlib.sha256(raw).hexdigest(),
                         model, input_bound, output_limit,
                     )
                     if self._failed:
                         raise OpenAiBridgeModelError("openai_bridge_post_already_failed")
+                    phase = "authorize"
                     self.budget.authorize_send(handle)
+                    phase = "transport"
                     response = await self._transport(raw, {
                         "Authorization": "Bearer " + self._api_key,
                         "OpenAI-Organization": self._organization_id,
                         "OpenAI-Project": self._project_id,
                         "Content-Type": "application/json",
                     })
+                    phase = "validate_response"
                     answer, usage = _validated_completion(response, model, input_bound, output_limit)
+                    phase = "complete"
                     cost = await self._ledger_call(self.budget.complete, handle, usage)
+                    phase = "usage_accounting"
                     MonetaryCostManager.increase_current_usage_in_parent_managers(float(cost))
+                    phase = "result"
                     result = TextTokenCostResponse(
                         data=answer, prompt_tokens_used=usage["input_tokens"],
                         completion_tokens_used=usage["output_tokens"],
@@ -307,7 +340,12 @@ class OpenAiBridgeClient:
                 raise
             if isinstance(error, OpenAiBridgeModelError):
                 raise
-            raise OpenAiBridgeModelError("openai_bridge_request_failed_no_retry") from None
+            # Only fixed local phase/category labels leave this boundary. In
+            # particular, provider errors can contain credentials and prompts.
+            raise OpenAiBridgeModelError(
+                "openai_bridge_request_failed_no_retry "
+                f"phase={phase} category={_request_error_category(error)}"
+            ) from None
 
 
 class OpenAiBridgeModel(GeneralLlm):
