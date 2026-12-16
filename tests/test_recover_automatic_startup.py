@@ -213,6 +213,7 @@ class StaleGitHub(FakeGitHub):
         self.runs = [copy.deepcopy(self.source)]
         self.workflow_result = {"id": 123, "path": WORKFLOW_PATH, "state": "active"}
         self.active = {}
+        self.repo_active = {}
         self.final_runs = None
         self.final_workflow = None
         self.read_count = 0
@@ -238,7 +239,10 @@ class StaleGitHub(FakeGitHub):
             return {"total_count": len(self.final_runs), "workflow_runs": self.final_runs}
         return super().recent_runs()
 
-    def active_runs(self, status):
+    def active_runs(self, status, *, repository_wide=False):
+        if repository_wide:
+            self.gets.append(("repo_active", status))
+            return self.repo_active.get(status)
         self.gets.append(("active", status))
         return self.active.get(status, {"total_count": 0, "workflow_runs": []})
 
@@ -440,6 +444,52 @@ class StaleRecoveryTests(unittest.TestCase):
         with self.assertRaises(RecoveryUnavailable):
             self.attempt(api)
         self.assertEqual(api.posts, 1)
+
+    def test_count_only_requires_complete_independent_inventory_and_final_checks(self):
+        for state in ACTIVE:
+            api = StaleGitHub()
+            api.active[state] = {"total_count": 1, "workflow_runs": []}
+            other = record(id=3, workflow_id=7, path=RECOVERY_PATH, status=state)
+            api.repo_active[state] = {"total_count": 1, "workflow_runs": [other]}
+            with self.subTest(state=state):
+                self.assertEqual(self.attempt(api)["status"], "one_fresh_automatic_run_requested")
+                self.assertEqual(api.posts, 1)
+                self.assertEqual(api.gets.count(("repo_active", state)), 1)
+                self.assertEqual(api.gets[-2:], [("recent", None), ("workflow", None)])
+
+    def test_repository_completion_cannot_hide_active_target_or_clear_bad_evidence(self):
+        other = record(id=3, workflow_id=7, path=RECOVERY_PATH, status="queued")
+        for rows, total, expected in (
+            ([], 0, "one_fresh_automatic_run_requested"),
+            ([record(status="queued")], 1, "automatic_run_active"),
+            ([dict(other, path=WORKFLOW_PATH)], 1, "automatic_run_active"),
+            ([dict(other, workflow_id=123)], 1, "automatic_run_active"),
+            ([], 1, None), ([other], 101, None), ([other, other], 2, None),
+            ([dict(other, head_branch="feature")], 1, None),
+            ([dict(other, status="completed")], 1, None),
+            ([dict(other, repository={})], 1, None), ([{}], 1, None),
+            ([], True, None),
+        ):
+            api = StaleGitHub()
+            api.active["queued"] = {"total_count": 1, "workflow_runs": []}
+            api.repo_active["queued"] = {"total_count": total, "workflow_runs": rows}
+            with self.subTest(rows=rows, total=total):
+                if expected:
+                    self.assertEqual(self.attempt(api)["status"], expected)
+                else:
+                    with self.assertRaises(RecoveryUnavailable):
+                        self.attempt(api)
+                self.assertEqual(api.posts, int(expected == "one_fresh_automatic_run_requested"))
+
+    def test_zero_count_with_a_row_blocks_and_bad_count_never_authorizes(self):
+        api = StaleGitHub()
+        api.active["queued"] = {"total_count": 0, "workflow_runs": [{"id": 9}]}
+        self.assertEqual(self.attempt(api)["status"], "automatic_run_active")
+        self.assertEqual(api.posts, 0)
+        api.active["queued"]["total_count"] = None
+        with self.assertRaises(RecoveryUnavailable):
+            self.attempt(api)
+        self.assertEqual(api.posts, 0)
 
     def test_get_failure_is_not_retried(self):
         api = StaleGitHub()

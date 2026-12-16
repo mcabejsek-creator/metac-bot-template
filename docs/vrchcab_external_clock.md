@@ -27,6 +27,22 @@ result. A recent production run should give `automatic_run_recent`. Only
 `one_fresh_automatic_run_requested` indicates an acknowledged dispatch.
 Verify the fresh production run separately.
 
+If GitHub's active-workflow filter reports a positive count with an empty
+page, recovery checks the matching status across the entire repository on
+main. Only a complete, validated page can clear this check. An active
+production run, inconsistent data, or a truncated page prevents dispatch.
+
+Clock completions also check the daily accuracy report after 09:00 UTC.
+Production deployments and production completions during 09, 15 and 21 UTC
+can wake the same check. The native daily review is scheduled for 07:43 UTC.
+The read-only review itself accepts these wakes on trusted main. Under its
+own concurrency lock it checks for a dated completion receipt. If missing,
+it records the day's fallback attempt before reading outcomes in the same
+job. It never dispatches another workflow. The completion receipt is stored
+only after the inventory is complete and the score archive exists, even if
+the separate native health check raised an alert. The report remains in
+`resolved-forecast-review`; a skipped wake or an attempt receipt is not a score.
+
 The fallback covers schedule delays. It still requires a functioning ChatGPT
 task and GitHub connection, push event delivery, Actions runners and API.
 To stop just the external clock, pause the ChatGPT task or disable

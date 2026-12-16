@@ -45,8 +45,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise RecoveryUnavailable("GitHub recovery redirect refused")
 
 
-class GitHub:
-    """Fixed GitHub GETs and at most one POST per recovery, no retry or redirect."""
+class GitHubActions:
+    """Transport for fixed GitHub endpoints; never retry or follow redirects."""
 
     def __init__(self, token, *, opener=None):
         if not isinstance(token, str) or not token or any(c.isspace() for c in token):
@@ -78,6 +78,8 @@ class GitHub:
         except (urllib.error.URLError, OSError, ValueError):
             raise RecoveryUnavailable("GitHub recovery outcome unavailable; no retry") from None
 
+
+class GitHub(GitHubActions):
     def run(self, run_id):
         return self._request("/actions/runs/" + str(run_id))
 
@@ -90,9 +92,11 @@ class GitHub:
     def workflow(self):
         return self._request("/actions/workflows/" + WORKFLOW)
 
-    def active_runs(self, status):
+    def active_runs(self, status, *, repository_wide=False):
         if status not in ACTIVE:
             raise RecoveryUnavailable("Unknown active run filter")
+        if repository_wide:
+            return self._request("/actions/runs?branch=main&status=" + status + "&per_page=100")
         return self._request("/actions/workflows/" + WORKFLOW
                              + "/runs?branch=main&status=" + status + "&per_page=1")
 
@@ -211,7 +215,7 @@ def recover(environ=None, *, event=None, api=None, now=None):
 
 
 
-def _wake_event(env, event):
+def _wake_event(env, event, *, for_daily_review=False):
     # Scheduled checks are authorized by the fixed main workflow context.
     # A monitoring completion is only a wake-up, never publication evidence.
     if env["GITHUB_EVENT_NAME"] == "schedule":
@@ -240,8 +244,11 @@ def _wake_event(env, event):
             or not isinstance(source.get("head_repository"), dict)
             or source["head_repository"].get("full_name") != REPOSITORY):
         raise RecoveryUnavailable("Untrusted wake source")
-    if (source.get("event") == "schedule" and source.get("head_branch") == "main"
+    if (not for_daily_review and source.get("event") == "schedule" and source.get("head_branch") == "main"
             and source.get("path") in WAKE_PATHS):
+        return
+    if (for_daily_review and source.get("event") in SOURCE_EVENTS
+            and source.get("path") == WORKFLOW_PATH and source.get("head_branch") == "main"):
         return
     # A clock completion can only wake the main-branch inventory. Never load
     # code, timestamps, artifacts, inputs or run identifiers from its branch.
@@ -353,8 +360,45 @@ def _safe_finished_job(source, envelope):
     return numbers == sorted(set(numbers))
 
 
+def _active_in_state(api, state, workflow_id):
+    page = api.active_runs(state)
+    if not isinstance(page, dict):
+        raise RecoveryUnavailable("Active workflow inventory unavailable for " + state)
+    total, rows = page.get("total_count"), page.get("workflow_runs")
+    if type(total) is not int or total < 0 or not isinstance(rows, list) or len(rows) > 1:
+        raise RecoveryUnavailable("Invalid active workflow inventory fields for " + state)
+    if rows:
+        return True
+    if total == 0:
+        return False
+
+    # A positive search count with no row is inconclusive. An independent
+    # repository-wide main-branch query must enumerate this whole state.
+    print(f"Active workflow inventory for {state}: count={total}, rows=0; checking repository")
+    page = api.active_runs(state, repository_wide=True)
+    if not isinstance(page, dict):
+        raise RecoveryUnavailable("Active repository inventory unavailable for " + state)
+    count, runs = page.get("total_count"), page.get("workflow_runs")
+    if (type(count) is not int or not isinstance(runs, list) or count != len(runs)
+            or len(runs) > 100):
+        raise RecoveryUnavailable("Incomplete active repository inventory for " + state)
+    ids = set()
+    for run in runs:
+        if (not isinstance(run, dict) or type(run.get("id")) is not int or run["id"] <= 0
+                or run["id"] in ids or run.get("status") != state or run.get("head_branch") != "main"
+                or not isinstance(run.get("repository"), dict)
+                or run["repository"].get("full_name") != REPOSITORY
+                or type(run.get("workflow_id")) is not int or run["workflow_id"] <= 0
+                or not isinstance(run.get("path"), str) or not run["path"].startswith(".github/workflows/")):
+            raise RecoveryUnavailable("Unverified active repository run for " + state)
+        if run["workflow_id"] == workflow_id or run["path"] == WORKFLOW_PATH:
+            return True
+        ids.add(run["id"])
+    return False
+
+
 def recover_stale(environ=None, *, event=None, api=None, now=None):
-    """At most eleven fixed GETs, one fresh dispatch, no in-check retry.
+    """At most sixteen fixed GETs, one fresh dispatch, no POST retry.
 
     Repeated wakeups are fresh observations, not replay of a model or
     publication operation. The existing production lock/journal and budget
@@ -387,14 +431,7 @@ def recover_stale(environ=None, *, event=None, api=None, now=None):
         return {"status": "latest_job_not_safe_for_recovery"}
     # Check even older active runs outside the bounded recent-history page.
     for state in sorted(ACTIVE):
-        page = api.active_runs(state)
-        if not isinstance(page, dict):
-            raise RecoveryUnavailable("Active run inventory unavailable")
-        total, runs = page.get("total_count"), page.get("workflow_runs")
-        if (type(total) is not int or total < 0 or not isinstance(runs, list)
-                or len(runs) != min(total, 1)):
-            raise RecoveryUnavailable("Active run inventory malformed")
-        if total:
+        if _active_in_state(api, state, workflow_id):
             return {"status": "automatic_run_active"}
     final, reason = _stale_candidate(api.recent_runs(), workflow_id, clock())
     if final is None:
