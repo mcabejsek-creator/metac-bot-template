@@ -86,8 +86,15 @@ class DailyReviewTests(unittest.TestCase):
                 self.assertFalse(reader.has_marker(self.name))
         for change in ({"head_sha": "b" * 40}, {"workflow_id": 77}, {"path": WORKFLOW_PATH},
                        {"head_branch": "feature"}):
-            with self.subTest(change=change), patch.object(reader, "_request", side_effect=[page, dict(self.run, **change)]), self.assertRaises(RecoveryUnavailable):
+            with self.subTest(change=change), patch.object(reader, "_request", side_effect=[page, dict(self.run, **change)]):
+                with self.assertRaises(RecoveryUnavailable):
+                    reader.has_marker(self.name)
+        self.artifact["workflow_run"]["head_branch"] = "feature"
+        with patch.object(reader, "_request", side_effect=[page, self.run]):
+            with self.assertRaises(RecoveryUnavailable):
                 reader.has_marker(self.name)
+        with patch.object(reader, "_request", side_effect=[page, dict(self.run, head_branch="feature")]):
+            self.assertFalse(reader.has_marker(self.name))
 
     def test_incomplete_or_malformed_receipt_lookup_blocks_scoring(self):
         reader = ReviewReader("synthetic")

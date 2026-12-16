@@ -34,7 +34,7 @@ class ReviewReader(GitHubActions):
                     or type(item.get("expired")) is not bool or type(item.get("size_in_bytes")) is not int
                     or item["size_in_bytes"] <= 0):
                 raise RecoveryUnavailable("Invalid daily marker metadata")
-            if origin["head_branch"] != "main" or item["expired"]:
+            if item["expired"]:
                 continue
             run = self._request(f"/actions/runs/{origin['id']}/attempts/1")
             if (run.get("id") != origin["id"] or not isinstance(origin.get("head_sha"), str)
