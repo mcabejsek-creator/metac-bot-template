@@ -11,9 +11,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
+import hashlib
 import json
 import re
 import threading
+import time
 import uuid
 
 
@@ -365,7 +367,10 @@ class OpenAIBridgeBudget:
         self._permit_lock = threading.Lock()
         self._issued = {}
         self._authorized = set()
-        self._completed = set()
+        self._completed = {}
+        # Only a successfully acknowledged completion makes its exact previous
+        # snapshot eligible for one read-only replication check in this process.
+        self._superseded_completions = {}
         self._abandoned_posts = set()
 
     def _current(self):
@@ -385,15 +390,25 @@ class OpenAIBridgeBudget:
             raise OpenAIBridgeRequestUncertain("Bridge request outcome is uncertain; this post cannot continue")
 
     def _load(self, *, require_active=True):
-        current = self.ensure_active() if require_active else self._current()
-        try:
-            state, sha = self.storage.load()
-        except OpenAIBridgeBudgetUnavailable:
-            raise
-        except Exception:
-            raise OpenAIBridgeBudgetUnavailable("Bridge ledger read was not acknowledged") from None
-        allowance, blocked = _validate_state(state, current=current)
-        return state, sha, current, allowance, blocked
+        for attempt in range(2):
+            current = self.ensure_active() if require_active else self._current()
+            try:
+                state, sha = self.storage.load()
+            except OpenAIBridgeBudgetUnavailable:
+                raise
+            except Exception:
+                raise OpenAIBridgeBudgetUnavailable("Bridge ledger read was not acknowledged") from None
+            allowance, blocked = _validate_state(state, current=current)
+            if all(state["requests"].get(request_id) == self._completed.get(request_id, reserved)
+                   for request_id, (_, reserved) in self._issued.items()):
+                return state, sha, current, allowance, blocked
+            # A matching revision and full payload prove that this process
+            # already replaced this exact snapshot. It cannot grant a permit.
+            # Re-read the remote branch once; never reconstruct it locally.
+            previous = self._superseded_completions.get(sha)
+            if attempt or previous is None or hashlib.sha256(_encoded(state)).digest() != previous:
+                raise OpenAIBridgeRequestUncertain("Bridge readback conflicts with acknowledged requests")
+            time.sleep(1)
 
     def preflight(self, post_id=None):
         if post_id is not None:
@@ -499,16 +514,19 @@ class OpenAIBridgeBudget:
             if state["requests"].get(handle.request_id) != expected:
                 self._abandoned_posts.add(handle.post_id)
                 raise OpenAIBridgeRequestUncertain("Bridge reservation changed; no further model permit")
-            state["requests"][handle.request_id] = {
+            previous_snapshot = hashlib.sha256(_encoded(state)).digest()
+            completed_row = {
                 **expected, "state": "complete", "completed_at": _time_text(current), "usage": receipt,
             }
+            state["requests"][handle.request_id] = completed_row
             try:
                 self.storage.save(state, sha)
             except Exception:
                 self._abandoned_posts.add(handle.post_id)
                 raise OpenAIBridgeRequestUncertain("Bridge response checkpoint was not acknowledged; stop this post") from None
             with self._permit_lock:
-                self._completed.add(handle.request_id)
+                self._completed[handle.request_id] = {**completed_row, "usage": dict(receipt)}
+                self._superseded_completions[sha] = previous_snapshot
             self._require_clean_post(handle.post_id)
         return estimate
 
