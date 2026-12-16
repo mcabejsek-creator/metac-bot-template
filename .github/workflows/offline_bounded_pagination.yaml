@@ -39,6 +39,8 @@ on:
       - "tests/test_queue_next_automatic.py"
       - "tools/recover_automatic_startup.py"
       - "tests/test_recover_automatic_startup.py"
+      - "tools/ensure_daily_review.py"
+      - "tests/test_ensure_daily_review.py"
       - ".github/workflows/recover_automatic_startup.yaml"
       - ".github/workflows/vrchcab_clock.yaml"
       - "automatic_one_selection.py"

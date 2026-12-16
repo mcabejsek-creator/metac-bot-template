@@ -225,6 +225,21 @@ class ActionsConfigurationTests(OfflineTestCase):
         self.assertNotIn("head_sha", str(checks["steps"]))
         self.assertIn(CLOCK_PATH, self.workflows["offline_bounded_pagination.yaml"]["on"]["pull_request"]["paths"])
 
+    def test_daily_review_fallback_only_runs_trusted_main_and_uses_its_github_token(self):
+        job = self.workflows["recover_automatic_startup.yaml"]["jobs"]["daily_review"]
+        for gate in ("github.ref == 'refs/heads/main'", "github.run_attempt == 1",
+                     "head_repository.full_name == github.repository", "head_branch == 'vrchcab-clock'",
+                     "actor.login == 'mcabejsek-creator'", "head_branch == 'main'",
+                     "path == '.github/workflows/run_bot_automatic.yaml'"):
+            self.assertIn(gate, job["if"])
+        self.assertNotIn("secrets.", str(job))
+        self.assertEqual(job["steps"][0]["with"], {"ref": "${{ github.sha }}", "persist-credentials": "false"})
+        self.assertEqual(job["steps"][-1]["run"], "python -B -m tools.ensure_daily_review")
+        self.assertEqual(job["steps"][-1]["env"], {"GITHUB_TOKEN": "${{ github.token }}"})
+        review_steps = self.workflows["review_bot.yaml"]["jobs"]["review_job"]["steps"]
+        complete = next(step for step in review_steps if step.get("name") == "Confirm complete score inventory")
+        self.assertIn(".summary.inventory_complete_within_bound == true", complete["run"])
+
     def test_source_checkout_does_not_persist_state_write_credentials(self):
         for name in (*self.publishers, "initialize_publication_state.yaml"):
             steps = next(iter(self.workflows[name]["jobs"].values()))["steps"]

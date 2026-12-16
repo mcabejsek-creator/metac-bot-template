@@ -27,6 +27,19 @@ result. A recent production run should give `automatic_run_recent`. Only
 `one_fresh_automatic_run_requested` indicates an acknowledged dispatch.
 Verify the fresh production run separately.
 
+If GitHub's active-workflow filter reports a positive count with an empty
+page, recovery checks the matching status across the entire repository on
+main. Only a complete, validated page can clear this check. An active
+production run, inconsistent data, or a truncated page prevents dispatch.
+
+Clock completions also check the daily accuracy report after 09:00 UTC.
+Production deployments and production completions during 09, 15 and 21 UTC
+can wake the same check. The native daily review is scheduled for 07:43 UTC.
+The fallback checks the scoring and inventory-completeness steps and the
+saved artifact even if the separate operating-health step raised an alert.
+If the day's score is missing, it can request one fresh read-only review on
+main. This job has no model or Metaculus credentials.
+
 The fallback covers schedule delays. It still requires a functioning ChatGPT
 task and GitHub connection, push event delivery, Actions runners and API.
 To stop just the external clock, pause the ChatGPT task or disable

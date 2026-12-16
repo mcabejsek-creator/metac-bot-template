@@ -58,6 +58,8 @@ jobs:
         env:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN_V2 }}
           GITHUB_TOKEN: ${{ github.token }}
+      - name: Confirm complete score inventory
+        run: jq -e '.summary.inventory_complete_within_bound == true' resolved-review.json
       - name: Review automatic operation
         if: ${{ always() && !cancelled() && steps.offline_checks.outcome == 'success' }}
         run: python -B tools/review_bot_health.py --output bot-health.json --summary bot-health.md
