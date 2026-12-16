@@ -226,18 +226,21 @@ class ActionsConfigurationTests(OfflineTestCase):
         self.assertIn(CLOCK_PATH, self.workflows["offline_bounded_pagination.yaml"]["on"]["pull_request"]["paths"])
 
     def test_daily_review_fallback_only_runs_trusted_main_and_uses_its_github_token(self):
-        job = self.workflows["recover_automatic_startup.yaml"]["jobs"]["daily_review"]
+        job = self.workflows["review_bot.yaml"]["jobs"]["review_job"]
         for gate in ("github.ref == 'refs/heads/main'", "github.run_attempt == 1",
                      "head_repository.full_name == github.repository", "head_branch == 'vrchcab-clock'",
                      "actor.login == 'mcabejsek-creator'", "head_branch == 'main'",
                      "path == '.github/workflows/run_bot_automatic.yaml'"):
             self.assertIn(gate, job["if"])
-        self.assertNotIn("secrets.", str(job))
         self.assertEqual(job["steps"][0]["with"], {"ref": "${{ github.sha }}", "persist-credentials": "false"})
-        self.assertEqual(job["steps"][-1]["run"], "python -B -m tools.ensure_daily_review")
-        self.assertEqual(job["steps"][-1]["env"], {"GITHUB_TOKEN": "${{ github.token }}"})
-        review_steps = self.workflows["review_bot.yaml"]["jobs"]["review_job"]["steps"]
-        complete = next(step for step in review_steps if step.get("name") == "Confirm complete score inventory")
+        by_id = {step.get("id"): step for step in job["steps"]}
+        self.assertEqual(by_id["plan"]["run"], "python -B -m tools.ensure_daily_review")
+        self.assertEqual(by_id["plan"]["env"], {"GITHUB_TOKEN": "${{ github.token }}"})
+        self.assertIn("steps.attempt.outputs.artifact-id != ''", by_id["score"]["if"])
+        self.assertIn("steps.complete.outcome == 'success'", job["steps"][-1]["if"])
+        self.assertIn("steps.archive.outputs.artifact-id != ''", job["steps"][-1]["if"])
+        self.assertLess(job["steps"].index(by_id["attempt"]), job["steps"].index(by_id["score"]))
+        complete = by_id["complete"]
         self.assertIn(".summary.inventory_complete_within_bound == true", complete["run"])
 
     def test_source_checkout_does_not_persist_state_write_credentials(self):
@@ -344,18 +347,20 @@ class ActionsConfigurationTests(OfflineTestCase):
     def test_review_is_read_only_enabled_daily_and_bootstraps_on_main(self):
         workflow = self.workflows["review_bot.yaml"]
         self.assertEqual(workflow["permissions"], {"contents": "read", "actions": "read"})
-        self.assertEqual(set(workflow["on"]), {"schedule", "push", "workflow_dispatch"})
+        self.assertEqual(set(workflow["on"]), {"schedule", "push", "workflow_dispatch", "workflow_run"})
         self.assertEqual(workflow["on"]["schedule"], [{"cron": "43 7 * * *"}])
         self.assertEqual(workflow["on"]["push"]["branches"], ["main"])
         expected_paths = {"resolved_forecast_review.py", "tests/test_resolved_forecast_review.py", "tools/review_bot_health.py",
                           "forecast_provenance.py", "forecast_provenance_store.py", "docs/forecast_provenance.json",
                           "tests/test_forecast_provenance.py", "tests/test_forecast_provenance_store.py",
+                          "tools/ensure_daily_review.py", "tests/test_ensure_daily_review.py",
                           "tests/test_review_bot_health.py", ".github/workflows/review_bot.yaml"}
         self.assertEqual(set(workflow["on"]["push"]["paths"]), expected_paths)
         self.assertTrue(expected_paths.issubset(self.workflows["offline_bounded_pagination.yaml"]["on"]["pull_request"]["paths"]))
         self.assertNotIn("env", workflow)
-        self.assertNotEqual(workflow["concurrency"]["group"], self.workflows[self.publishers[0]]["concurrency"]["group"])
         job = workflow["jobs"]["review_job"]
+        self.assertNotEqual(job["concurrency"]["group"], self.workflows[self.publishers[0]]["concurrency"]["group"])
+        self.assertEqual(job["concurrency"]["queue"], "max")
         self.assertNotIn("REVIEW_BOT_ENABLED", job["if"])
         self.assertIn("github.ref == 'refs/heads/main'", job["if"])
         self.assertIn("github.run_attempt == 1", job["if"])
@@ -373,7 +378,7 @@ class ActionsConfigurationTests(OfflineTestCase):
                                              "GITHUB_TOKEN": "${{ github.token }}"})
         self.assertEqual(health["run"], "python -B tools/review_bot_health.py --output bot-health.json --summary bot-health.md")
         self.assertEqual(health["env"], {"GITHUB_TOKEN": "${{ github.token }}"})
-        self.assertEqual(health["if"], "${{ always() && !cancelled() && steps.offline_checks.outcome == 'success' }}")
+        self.assertEqual(health["if"], "${{ always() && !cancelled() && steps.offline_checks.outcome == 'success' && steps.plan.outputs.status == 'normal_review' }}")
         self.assertEqual(steps[0]["with"]["persist-credentials"], "false")
         self.assertLess(steps.index(checks), steps.index(evaluation))
         self.assertLess(steps.index(checks), steps.index(health))
@@ -385,8 +390,9 @@ class ActionsConfigurationTests(OfflineTestCase):
         self.assertNotIn("env", checks)
         for step in steps:
             self.assertNotIn("${{", step.get("run", ""))
-            if step not in (evaluation, health): self.assertNotIn("env", step)
-        for step in steps[-2:]:
+            if step not in (evaluation, health) and step.get("id") != "plan":
+                self.assertNotIn("env", step)
+        for step in steps[-3:-1]:
             self.assertIn("always()", step["if"])
             self.assertIn("steps.offline_checks.outcome == 'success'", step["if"])
 

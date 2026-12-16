@@ -1,130 +1,93 @@
-"""Use a trusted clock or production completion to back up the daily read-only review."""
+"""Decide whether this read-only review job should score under its own concurrency lock."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import json
 import os
+from pathlib import Path
 import re
 
 from tools.recover_automatic_startup import (
-    ACTIVE, GitHubActions, RecoveryUnavailable, _context, _validate_run, _wake_event,
+    GitHubActions, REPOSITORY, RecoveryUnavailable, _wake_event,
 )
 
-WORKFLOW = "review_bot.yaml"
-PATH = ".github/workflows/" + WORKFLOW
-ARTIFACT = "resolved-forecast-review"
-MAX_RUNS = 8
+PATH = ".github/workflows/review_bot.yaml"
+WORKFLOW_ID = 347996131
+SCORE = "vrchcab-complete-score-"
+ATTEMPT = "vrchcab-review-attempt-"
+MARKER_LIMIT = 12
 
 
-class ReviewAPI(GitHubActions):
-    def workflow(self):
-        return self._request("/actions/workflows/" + WORKFLOW)
-
-    def runs(self, day):
-        return self._request(f"/actions/workflows/{WORKFLOW}/runs?branch=main&created={day}&per_page={MAX_RUNS}")
-
-    def jobs(self, run_id):
-        return self._request(f"/actions/runs/{run_id}/attempts/1/jobs?per_page=1")
-
-    def artifacts(self, run_id):
-        return self._request(f"/actions/runs/{run_id}/artifacts?name={ARTIFACT}&per_page=1")
-
-    def dispatch(self):
-        return self._request("/actions/workflows/" + WORKFLOW + "/dispatches", dispatch=True)
-
-
-def _items(page, key, limit):
-    if not isinstance(page, dict):
-        raise RecoveryUnavailable("Missing daily review inventory: " + key)
-    rows, total = page.get(key), page.get("total_count")
-    if (not isinstance(rows, list) or type(total) is not int or total != len(rows)
-            or total > limit or any(not isinstance(row, dict) for row in rows)):
-        raise RecoveryUnavailable("Incomplete daily review inventory: " + key)
-    return rows
-
-
-def _saved_score(api, run):
-    jobs = _items(api.jobs(run["id"]), "jobs", 1)
-    if not jobs:
+class ReviewReader(GitHubActions):
+    def has_marker(self, name):
+        page = self._request(f"/actions/artifacts?name={name}&per_page={MARKER_LIMIT}")
+        rows, total = page.get("artifacts"), page.get("total_count")
+        if (type(total) is not int or not isinstance(rows, list) or total != len(rows)
+                or total > MARKER_LIMIT):
+            raise RecoveryUnavailable("Incomplete daily marker inventory")
+        for item in rows:
+            if not isinstance(item, dict) or item.get("name") != name:
+                raise RecoveryUnavailable("Invalid daily marker inventory")
+            origin = item.get("workflow_run")
+            if not isinstance(origin, dict) or type(origin.get("id")) is not int or origin["id"] <= 0:
+                raise RecoveryUnavailable("Invalid daily marker origin")
+            if origin.get("head_branch") != "main" or item.get("expired") is True:
+                continue
+            if (item.get("expired") is not False or type(item.get("size_in_bytes")) is not int
+                    or item["size_in_bytes"] <= 0):
+                raise RecoveryUnavailable("Invalid daily marker metadata")
+            run = self._request(f"/actions/runs/{origin['id']}/attempts/1")
+            if (run.get("id") != origin["id"] or not isinstance(origin.get("head_sha"), str)
+                    or not re.fullmatch(r"[a-f0-9]{40}", origin["head_sha"])
+                    or run.get("head_sha") != origin["head_sha"]):
+                raise RecoveryUnavailable("Daily marker run identity differs")
+            if (run.get("workflow_id") == WORKFLOW_ID and run.get("path") == PATH
+                    and run.get("head_branch") == "main" and run.get("run_attempt") == 1
+                    and isinstance(run.get("repository"), dict) and run["repository"].get("full_name") == REPOSITORY
+                    and isinstance(run.get("head_repository"), dict) and run["head_repository"].get("full_name") == REPOSITORY
+                    and run.get("event") in {"schedule", "push", "workflow_dispatch", "workflow_run"}):
+                return True
         return False
-    job = jobs[0]
-    if (job.get("name") != "review_job" or job.get("run_id") != run["id"] or job.get("run_attempt") != 1
-            or job.get("head_sha") != run["head_sha"] or job.get("status") != "completed"
-            or not isinstance(job.get("steps"), list)):
-        raise RecoveryUnavailable("Daily review job identity unavailable")
-    for name in ("Review forecasts", "Confirm complete score inventory", "Keep the review"):
-        matching = [step for step in job["steps"] if isinstance(step, dict) and step.get("name") == name]
-        if (len(matching) != 1 or matching[0].get("status") != "completed"
-                or matching[0].get("conclusion") != "success"):
-            return False
-    artifacts = _items(api.artifacts(run["id"]), "artifacts", 1)
-    if not artifacts:
-        return False
-    artifact = artifacts[0]
-    origin = artifact.get("workflow_run")
-    if (artifact.get("name") != ARTIFACT or not isinstance(origin, dict)
-            or origin.get("id") != run["id"] or origin.get("head_sha") != run["head_sha"]
-            or origin.get("head_branch") != "main"):
-        raise RecoveryUnavailable("Daily review artifact identity unavailable")
-    return (artifact.get("expired") is False and type(artifact.get("size_in_bytes")) is int
-            and artifact["size_in_bytes"] > 0)
 
 
-def ensure_daily_review(env, *, now=None, api=None, event=None):
-    # The job accepts no inputs, URLs, refs or artifacts from the waking run.
-    _context(env, ("workflow_run",))
+def plan(env, *, now=None, reader=None, event=None):
+    if (env.get("GITHUB_ACTIONS") != "true" or env.get("GITHUB_REPOSITORY") != REPOSITORY
+            or env.get("GITHUB_REF") != "refs/heads/main" or env.get("GITHUB_RUN_ATTEMPT") != "1"
+            or env.get("GITHUB_WORKFLOW_REF") != f"{REPOSITORY}/{PATH}@refs/heads/main"
+            or not re.fullmatch(r"[1-9][0-9]*", env.get("GITHUB_RUN_ID", ""))
+            or not re.fullmatch(r"[a-f0-9]{40}", env.get("GITHUB_SHA", ""))):
+        raise RecoveryUnavailable("Daily review requires its own first main-branch attempt")
+    now = now or datetime.now(timezone.utc)
+    day = now.date().isoformat()
+    if env.get("GITHUB_EVENT_NAME") in {"push", "schedule", "workflow_dispatch"}:
+        return "normal_review", day
+    if env.get("GITHUB_EVENT_NAME") != "workflow_run":
+        raise RecoveryUnavailable("Unexpected daily review event")
     _wake_event(env, event, for_daily_review=True)
-    clock = (lambda: datetime.now(timezone.utc)) if now is None else (lambda: now)
-    now = clock()
-    if now.hour < 9:  # Give the native 07:43 UTC schedule time to finish.
-        return "before_daily_fallback_window"
-    api = api or ReviewAPI(env.get("GITHUB_TOKEN", ""))
-    wf = api.workflow()
-    if (wf.get("path") != PATH or type(wf.get("id")) is not int or wf["id"] <= 0
-            or not isinstance(wf.get("state"), str)):
-        raise RecoveryUnavailable("Daily review workflow identity unavailable")
-    if wf["state"] != "active":
-        return "daily_review_disabled"
-    today = now.date()
-    runs = _items(api.runs(today.isoformat()), "workflow_runs", MAX_RUNS)
-    ids = set()
-    active = recent = fallback_attempted = False
-    for run in runs:
-        started, updated = _validate_run(run, wf["id"], path=PATH)
-        if (run["id"] in ids or started.date() != today or updated < started
-                or updated > now + timedelta(seconds=30) or not isinstance(run.get("head_sha"), str)
-                or not re.fullmatch(r"[a-f0-9]{40}", run["head_sha"])):
-            raise RecoveryUnavailable("Invalid daily review run evidence")
-        ids.add(run["id"])
-        active |= run["status"] in ACTIVE
-        recent |= now - updated < timedelta(minutes=10)
-        actor = run.get("actor")
-        if run["event"] == "workflow_dispatch":
-            if not isinstance(actor, dict) or not isinstance(actor.get("login"), str):
-                raise RecoveryUnavailable("Daily review dispatcher identity unavailable")
-            fallback_attempted |= actor["login"] == "github-actions[bot]"
-    if active or recent:
-        return "daily_review_active_or_recent"
-    for run in runs:
-        if (run["run_attempt"] == 1 and run.get("conclusion") in {"success", "failure"}
-                and _saved_score(api, run)):
-            return "daily_score_already_saved"
-    if fallback_attempted:
-        raise RecoveryUnavailable("Today's fallback already ran without a confirmed score")
-    # A native or manual review can start while job and artifact evidence is
-    # being read. A changed snapshot always defers to the next independent wake.
-    final_runs = _items(api.runs(today.isoformat()), "workflow_runs", MAX_RUNS)
-    if final_runs != runs or clock().date() != today:
-        return "daily_review_inventory_changed"
-    latest = api.workflow()
-    if any(latest.get(key) != wf[key] for key in ("id", "path", "state")):
-        return "daily_review_workflow_changed"
-    api.dispatch()
-    return "one_readonly_daily_review_requested"
+    if now.hour < 9:
+        return "before_daily_fallback_window", day
+    reader = reader or ReviewReader(env.get("GITHUB_TOKEN", ""))
+    if reader.has_marker(SCORE + day):
+        return "daily_score_already_saved", day
+    if reader.has_marker(ATTEMPT + day):
+        return "daily_fallback_previously_attempted", day
+    return "score_in_this_run", day
+
+
+def main():
+    try:
+        status, day = plan(os.environ)
+    except RecoveryUnavailable as exc:
+        print("DAILY_REVIEW " + json.dumps({"status": "unavailable", "reason": str(exc)}))
+        return 1
+    print("DAILY_REVIEW " + json.dumps({"status": status, "date_utc": day}))
+    if status == "daily_fallback_previously_attempted":
+        print("::warning::An earlier fallback attempted today's score. Its completion is unconfirmed.")
+    if status in {"normal_review", "score_in_this_run"}:
+        Path("daily-review-marker.txt").write_text(day + " " + os.environ["GITHUB_RUN_ID"] + "\n")
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+        output.write(f"status={status}\nday={day}\n")
+    return 0
 
 
 if __name__ == "__main__":
-    try:
-        print("DAILY_REVIEW " + json.dumps({"status": ensure_daily_review(os.environ)}))
-    except RecoveryUnavailable as exc:
-        print("DAILY_REVIEW " + json.dumps({"status": "unavailable", "reason": str(exc)}))
-        raise SystemExit(1)
+    raise SystemExit(main())

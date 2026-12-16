@@ -137,11 +137,11 @@ def _event_source(event):
     return source["id"]
 
 
-def _validate_run(run, workflow_id=None, *, path=WORKFLOW_PATH):
+def _validate_run(run, workflow_id=None):
     if (not isinstance(run, dict) or type(run.get("id")) is not int or run["id"] <= 0
             or type(run.get("workflow_id")) is not int or run["workflow_id"] <= 0
             or (workflow_id is not None and run["workflow_id"] != workflow_id)
-            or run.get("path") != path or run.get("head_branch") != "main"
+            or run.get("path") != WORKFLOW_PATH or run.get("head_branch") != "main"
             or not isinstance(run.get("repository"), dict)
             or run["repository"].get("full_name") != REPOSITORY
             or not isinstance(run.get("head_repository"), dict)

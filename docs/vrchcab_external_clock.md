@@ -35,10 +35,13 @@ production run, inconsistent data, or a truncated page prevents dispatch.
 Clock completions also check the daily accuracy report after 09:00 UTC.
 Production deployments and production completions during 09, 15 and 21 UTC
 can wake the same check. The native daily review is scheduled for 07:43 UTC.
-The fallback checks the scoring and inventory-completeness steps and the
-saved artifact even if the separate operating-health step raised an alert.
-If the day's score is missing, it can request one fresh read-only review on
-main. This job has no model or Metaculus credentials.
+The read-only review itself accepts these wakes on trusted main. Under its
+own concurrency lock it checks for a dated completion receipt. If missing,
+it records the day's fallback attempt before reading outcomes in the same
+job. It never dispatches another workflow. The completion receipt is stored
+only after the inventory is complete and the score archive exists, even if
+the separate native health check raised an alert. The report remains in
+`resolved-forecast-review`; a skipped wake or an attempt receipt is not a score.
 
 The fallback covers schedule delays. It still requires a functioning ChatGPT
 task and GitHub connection, push event delivery, Actions runners and API.
