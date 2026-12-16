@@ -9,6 +9,7 @@ import json
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 import openai_bridge_budget as bridge
 from github_publication import StateConflict
@@ -187,7 +188,19 @@ class BridgeBudgetTests(unittest.TestCase):
             self.budget.assert_publishable(10)
         with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
             self.reserve()
-        self.assertEqual(Decimal(self.budget.preflight()["reserved_usd"]), Decimal("0.25"))
+        status = self.budget.preflight()
+        self.assertEqual(Decimal(status["reserved_usd"]), Decimal("0.25"))
+        self.assertEqual(Decimal(status["accounted_usd"]), Decimal("0.000072"))
+        self.assertEqual(status["blocked_post_ids"], [10])
+        for change in ("missing", "different"):
+            altered = copy.deepcopy(self.storage.state)
+            if change == "missing":
+                del altered["requests"][handle.request_id]
+            else:
+                altered["requests"][handle.request_id]["request_digest"] = "b" * 64
+            with self.subTest(change=change), patch.object(self.storage, "state", altered), \
+                    self.assertRaises(bridge.OpenAIBridgeBudgetUnavailable):
+                self.budget.preflight()
         restarted = bridge.OpenAIBridgeBudget(self.storage, clock=lambda: NOW)
         self.assertEqual(Decimal(restarted.preflight()["accounted_usd"]), Decimal("0.000072"))
 
@@ -433,9 +446,184 @@ class BridgeStorageTests(GitHubTestCase):
     def setUp(self):
         super().setUp()
         self.storage = bridge.GitHubBridgeStorage(self.runner())
+        # Simulated replica reads advance through the supplied responses immediately.
+        delay = patch("time.sleep")
+        delay.start()
+        self.addCleanup(delay.stop)
 
     def budget(self):
         return bridge.OpenAIBridgeBudget(self.storage, clock=lambda: NOW)
+
+    def complete_and_capture_prior_blob(self, budget, post_id=10):
+        handle = budget.reserve(post_id, DIGEST, "gpt-4.1", 92_232, 8_192)
+        prior = self.server.files[self.storage.contents.path]
+        budget.authorize_send(handle)
+        budget.complete(handle, {"input_tokens": 10, "output_tokens": 5})
+        return handle, prior
+
+    def sidecar_calls_since(self, start):
+        return [method for method, url in self.server.calls[start:]
+                if url == self.storage.contents.url]
+
+    def test_exact_pre_completion_blob_then_current_allows_new_reservation_once(self):
+        self.storage.initialize_once()
+        budget = self.budget()
+        first, prior = self.complete_and_capture_prior_blob(budget)
+        self.server.stale_reads.append(prior)
+        start = len(self.server.calls)
+        second = budget.reserve(10, DIGEST, "gpt-4.1", 92_232, 8_192)
+        self.assertEqual(self.sidecar_calls_since(start), ["GET", "GET", "PUT"])
+        self.assertNotEqual(second.request_id, first.request_id)
+        with self.assertRaises(bridge.OpenAIBridgeBudgetUnavailable):
+            budget.authorize_send(first)
+        budget.authorize_send(second)
+        with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
+            budget.authorize_send(second)
+        state, _ = self.storage.load()
+        self.assertEqual(state["requests"][first.request_id]["state"], "complete")
+        self.assertEqual(state["requests"][second.request_id]["state"], "reserved")
+        self.assertEqual(bridge._validate_state(state)[0].accounted, Decimal("0.250072"))
+
+    def test_prepublication_read_requires_fresh_receipt_without_any_new_write(self):
+        self.storage.initialize_once()
+        budget = self.budget()
+        _, prior = self.complete_and_capture_prior_blob(budget)
+        committed = self.server.files[self.storage.contents.path]
+        self.server.stale_reads.append(prior)
+        start = len(self.server.calls)
+        budget.assert_publishable(10)
+        self.assertEqual(self.sidecar_calls_since(start), ["GET", "GET"])
+        self.assertEqual(self.server.files[self.storage.contents.path], committed)
+
+    def test_second_stale_read_or_unknown_blob_identity_never_grants_new_permit(self):
+        self.storage.initialize_once()
+        budget = self.budget()
+        _, prior = self.complete_and_capture_prior_blob(budget)
+        # Equal decrypted content under different ciphertext is a different Git blob.
+        other_sha = self.codec.encode(self.codec.decode(prior, bridge.RESOURCE), bridge.RESOURCE)
+        self.assertNotEqual(prior, other_sha)
+        for responses in ([other_sha], [prior, prior]):
+            with self.subTest(reads=len(responses)):
+                self.server.stale_reads.extend(responses)
+                start = len(self.server.calls)
+                with self.assertRaises(bridge.OpenAIBridgeBudgetUnavailable):
+                    budget.reserve(10, DIGEST, "gpt-4.1", 92_232, 8_192)
+                self.assertEqual(self.sidecar_calls_since(start), ["GET"] * len(responses))
+
+    def test_foreign_pending_on_fresh_read_remains_fully_reserved_and_blocks_publication(self):
+        self.storage.initialize_once()
+        budget = self.budget()
+        _, prior = self.complete_and_capture_prior_blob(budget)
+        self.budget().reserve(10, DIGEST, "gpt-4.1", 92_232, 8_192)
+        self.server.stale_reads.append(prior)
+        start = len(self.server.calls)
+        with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
+            budget.assert_publishable(10)
+        self.assertEqual(self.sidecar_calls_since(start), ["GET", "GET"])
+        start = len(self.server.calls)
+        with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
+            budget.reserve(10, DIGEST, "gpt-4.1", 92_232, 8_192)
+        self.assertEqual(self.sidecar_calls_since(start), ["GET"])
+        self.assertEqual(Decimal(self.budget().preflight()["unfinished_reserved_usd"]), Decimal("0.25"))
+
+    def test_new_view_must_preserve_every_acknowledged_terminal_row(self):
+        self.storage.initialize_once()
+        budget = self.budget()
+        earlier, _ = self.complete_and_capture_prior_blob(budget, 11)
+        _, prior = self.complete_and_capture_prior_blob(budget, 10)
+        committed, _ = self.storage.load()
+        for change in ("missing", "different"):
+            with self.subTest(change=change):
+                current = copy.deepcopy(committed)
+                if change == "missing":
+                    del current["requests"][earlier.request_id]
+                else:
+                    # Still a schema-valid terminal receipt, but a different request.
+                    current["requests"][earlier.request_id]["request_digest"] = "b" * 64
+                conflicting = self.codec.encode(json.dumps(current).encode(), bridge.RESOURCE)
+                self.server.stale_reads.extend([prior, conflicting])
+                start = len(self.server.calls)
+                with self.assertRaises(bridge.OpenAIBridgeBudgetUnavailable):
+                    budget.assert_publishable(10)
+                self.assertEqual(self.sidecar_calls_since(start), ["GET", "GET"])
+
+    def test_lost_completion_ack_quarantines_only_its_post_with_exact_remote_settlement(self):
+        self.storage.initialize_once()
+        budget = self.budget()
+        first = budget.reserve(10, DIGEST, "gpt-4.1", 92_232, 8_192)
+        budget.authorize_send(first)
+        self.server.lose_ack = "after"
+        with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
+            budget.complete(first, {"input_tokens": 10, "output_tokens": 5})
+
+        state, _ = self.storage.load()
+        for defect in ("missing", "different"):
+            conflicted = copy.deepcopy(state)
+            if defect == "missing":
+                del conflicted["requests"][first.request_id]
+            else:
+                conflicted["requests"][first.request_id]["request_digest"] = "b" * 64
+            self.server.stale_reads.append(self.codec.encode(json.dumps(conflicted).encode(), bridge.RESOURCE))
+            start = len(self.server.calls)
+            with self.subTest(defect=defect), self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
+                budget.reserve(11, DIGEST, "gpt-4.1", 92_232, 8_192)
+            self.assertEqual(self.sidecar_calls_since(start), ["GET"])
+
+        other = budget.reserve(11, DIGEST, "gpt-4.1", 92_232, 8_192)
+        budget.authorize_send(other)
+        budget.complete(other, {"input_tokens": 10, "output_tokens": 5})
+        budget.assert_publishable(11)
+        summary = budget.preflight()
+        self.assertEqual(summary["blocked_post_ids"], [10])
+        self.assertEqual(Decimal(summary["accounted_usd"]), Decimal("0.000144"))
+        start = len(self.server.calls)
+        for action in (lambda: budget.preflight(10), lambda: budget.assert_publishable(10),
+                       lambda: budget.reserve(10, DIGEST, "gpt-4.1", 92_232, 8_192),
+                       lambda: budget.authorize_send(first),
+                       lambda: budget.complete(first, {"input_tokens": 10, "output_tokens": 5})):
+            with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
+                action()
+        self.assertEqual(self.server.calls[start:], [])
+
+    def test_lost_terminal_ack_stays_blocked_even_if_remote_blob_is_complete(self):
+        self.storage.initialize_once()
+        budget = self.budget()
+        handle = budget.reserve(10, DIGEST, "gpt-4.1", 92_232, 8_192)
+        budget.authorize_send(handle)
+        self.server.lose_ack = "after"
+        with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
+            budget.complete(handle, {"input_tokens": 10, "output_tokens": 5})
+        start = len(self.server.calls)
+        with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
+            budget.assert_publishable(10)
+        with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
+            budget.reserve(10, DIGEST, "gpt-4.1", 92_232, 8_192)
+        self.assertEqual(self.server.calls[start:], [])
+        self.assertEqual(self.storage.load()[0]["requests"][handle.request_id]["state"], "complete")
+
+    def test_completion_cannot_be_retried_after_observed_reservation_disappears(self):
+        self.storage.initialize_once()
+        missing = self.server.files[self.storage.contents.path]
+        budget = self.budget()
+        handle = budget.reserve(10, DIGEST, "gpt-4.1", 92_232, 8_192)
+        budget.authorize_send(handle)
+        self.server.stale_reads.append(missing)
+        usage = {"input_tokens": 10, "output_tokens": 5}
+        start = len(self.server.calls)
+        with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
+            budget.complete(handle, usage)
+        self.assertEqual(self.sidecar_calls_since(start), ["GET"])
+        # The next GET would return the actual reservation. Directly invoking
+        # complete again still cannot settle this ambiguous checkpoint.
+        start = len(self.server.calls)
+        with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
+            budget.complete(handle, usage)
+        with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
+            budget.assert_publishable(10)
+        self.assertEqual(self.server.calls[start:], [])
+        status = self.budget().preflight()
+        self.assertEqual(status["blocked_post_ids"], [10])
+        self.assertEqual(Decimal(status["unfinished_reserved_usd"]), Decimal("0.25"))
 
     def test_constructor_and_load_never_initialize_any_state(self):
         self.assertEqual(self.server.calls, [])

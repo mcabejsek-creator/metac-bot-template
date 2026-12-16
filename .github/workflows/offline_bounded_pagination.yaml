@@ -6,6 +6,8 @@ on:
   pull_request:
     paths:
       - "automatic_model.py"
+      - "openai_bridge_budget.py"
+      - "tests/test_openai_bridge_budget.py"
       - "automatic_comment_recovery.py"
       - "tests/test_automatic_comment_recovery.py"
       - "tests/test_binary_event_context.py"
