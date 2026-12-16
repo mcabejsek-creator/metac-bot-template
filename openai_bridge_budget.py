@@ -368,6 +368,7 @@ class OpenAIBridgeBudget:
         self._issued = {}
         self._authorized = set()
         self._completed = {}
+        self._unacknowledged_completions = {}
         # Only a successfully acknowledged completion makes its exact previous
         # snapshot eligible for one read-only replication check in this process.
         self._superseded_completions = {}
@@ -389,7 +390,7 @@ class OpenAIBridgeBudget:
         if post_id in self._abandoned_posts:
             raise OpenAIBridgeRequestUncertain("Bridge request outcome is uncertain; this post cannot continue")
 
-    def _load(self, *, require_active=True):
+    def _load(self, *, require_active=True, overview=False):
         for attempt in range(2):
             current = self.ensure_active() if require_active else self._current()
             try:
@@ -399,7 +400,13 @@ class OpenAIBridgeBudget:
             except Exception:
                 raise OpenAIBridgeBudgetUnavailable("Bridge ledger read was not acknowledged") from None
             allowance, blocked = _validate_state(state, current=current)
-            if all(state["requests"].get(request_id) == self._completed.get(request_id, reserved)
+            rows = state["requests"]
+            # The read-only overview may observe the exact completion whose
+            # acknowledgement was lost. Its post stays locally quarantined.
+            if all(request_id in rows and (
+                    rows[request_id] == self._completed.get(request_id, reserved)
+                    or (overview and request_id in self._unacknowledged_completions
+                        and rows[request_id] == self._unacknowledged_completions[request_id]))
                    for request_id, (_, reserved) in self._issued.items()):
                 return state, sha, current, allowance, blocked
             # A matching revision and full payload prove that this process
@@ -414,7 +421,7 @@ class OpenAIBridgeBudget:
         if post_id is not None:
             self._require_clean_post(post_id)
         with self._io_lock:
-            _, _, _, allowance, blocked = self._load()
+            _, _, _, allowance, blocked = self._load(overview=post_id is None)
             blocked |= self._abandoned_posts
             if post_id is not None and post_id in blocked:
                 raise OpenAIBridgeRequestUncertain("Bridge post has an unfinished model request; no resend")
@@ -509,7 +516,13 @@ class OpenAIBridgeBudget:
         receipt, estimate = _usage_for(handle.model, usage,
             input_token_bound=handle.input_token_bound, max_output_tokens=handle.max_output_tokens)
         with self._io_lock:
-            state, sha, current, _, _ = self._load(require_active=False)
+            try:
+                state, sha, current, _, _ = self._load(require_active=False)
+            except OpenAIBridgeRequestUncertain:
+                # A conflicting read must retain the previous reservation
+                # mismatch latch even when a later GET changes its answer.
+                self._abandoned_posts.add(handle.post_id)
+                raise
             self._require_clean_post(handle.post_id)
             if state["requests"].get(handle.request_id) != expected:
                 self._abandoned_posts.add(handle.post_id)
@@ -523,6 +536,7 @@ class OpenAIBridgeBudget:
                 self.storage.save(state, sha)
             except Exception:
                 self._abandoned_posts.add(handle.post_id)
+                self._unacknowledged_completions[handle.request_id] = {**completed_row, "usage": dict(receipt)}
                 raise OpenAIBridgeRequestUncertain("Bridge response checkpoint was not acknowledged; stop this post") from None
             with self._permit_lock:
                 self._completed[handle.request_id] = {**completed_row, "usage": dict(receipt)}

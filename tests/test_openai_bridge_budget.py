@@ -9,6 +9,7 @@ import json
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 import openai_bridge_budget as bridge
 from github_publication import StateConflict
@@ -187,7 +188,19 @@ class BridgeBudgetTests(unittest.TestCase):
             self.budget.assert_publishable(10)
         with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
             self.reserve()
-        self.assertEqual(Decimal(self.budget.preflight()["reserved_usd"]), Decimal("0.25"))
+        status = self.budget.preflight()
+        self.assertEqual(Decimal(status["reserved_usd"]), Decimal("0.25"))
+        self.assertEqual(Decimal(status["accounted_usd"]), Decimal("0.000072"))
+        self.assertEqual(status["blocked_post_ids"], [10])
+        for change in ("missing", "different"):
+            altered = copy.deepcopy(self.storage.state)
+            if change == "missing":
+                del altered["requests"][handle.request_id]
+            else:
+                altered["requests"][handle.request_id]["request_digest"] = "b" * 64
+            with self.subTest(change=change), patch.object(self.storage, "state", altered), \
+                    self.assertRaises(bridge.OpenAIBridgeBudgetUnavailable):
+                self.budget.preflight()
         restarted = bridge.OpenAIBridgeBudget(self.storage, clock=lambda: NOW)
         self.assertEqual(Decimal(restarted.preflight()["accounted_usd"]), Decimal("0.000072"))
 
@@ -433,6 +446,10 @@ class BridgeStorageTests(GitHubTestCase):
     def setUp(self):
         super().setUp()
         self.storage = bridge.GitHubBridgeStorage(self.runner())
+        # Simulated replica reads advance through the supplied responses immediately.
+        delay = patch("time.sleep")
+        delay.start()
+        self.addCleanup(delay.stop)
 
     def budget(self):
         return bridge.OpenAIBridgeBudget(self.storage, clock=lambda: NOW)
@@ -545,6 +562,30 @@ class BridgeStorageTests(GitHubTestCase):
             budget.reserve(10, DIGEST, "gpt-4.1", 92_232, 8_192)
         self.assertEqual(self.server.calls[start:], [])
         self.assertEqual(self.storage.load()[0]["requests"][handle.request_id]["state"], "complete")
+
+    def test_completion_cannot_be_retried_after_observed_reservation_disappears(self):
+        self.storage.initialize_once()
+        missing = self.server.files[self.storage.contents.path]
+        budget = self.budget()
+        handle = budget.reserve(10, DIGEST, "gpt-4.1", 92_232, 8_192)
+        budget.authorize_send(handle)
+        self.server.stale_reads.append(missing)
+        usage = {"input_tokens": 10, "output_tokens": 5}
+        start = len(self.server.calls)
+        with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
+            budget.complete(handle, usage)
+        self.assertEqual(self.sidecar_calls_since(start), ["GET"])
+        # The next GET would return the actual reservation. Directly invoking
+        # complete again still cannot settle this ambiguous checkpoint.
+        start = len(self.server.calls)
+        with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
+            budget.complete(handle, usage)
+        with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
+            budget.assert_publishable(10)
+        self.assertEqual(self.server.calls[start:], [])
+        status = self.budget().preflight()
+        self.assertEqual(status["blocked_post_ids"], [10])
+        self.assertEqual(Decimal(status["unfinished_reserved_usd"]), Decimal("0.25"))
 
     def test_constructor_and_load_never_initialize_any_state(self):
         self.assertEqual(self.server.calls, [])
