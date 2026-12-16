@@ -1,10 +1,9 @@
-"""Dormant, finite reservations for the December OpenAI credit bridge.
+"""Lifetime accounting for the December OpenAI credit bridge.
 
-Every model POST needs its own acknowledged reservation. Reservations never
-expire, roll over or receive refunds, including after a successful response.
-This is a conservative application allocation, not an OpenAI credit-balance
-API or proof of which account credit paid an invoice. No module import,
-constructor or ordinary load initializes the existing publication journal.
+Every model POST needs its own acknowledged full reservation. Only validated,
+durable receipts settle to uncached usage plus a 20% safety margin. Original
+reservations and receipts remain intact across restarts and month boundaries.
+This ledger measures the application allowance, independently of billing.
 """
 
 from __future__ import annotations
@@ -20,6 +19,7 @@ import uuid
 
 BRIDGE_ID = "openai-credit-bridge-20261214-v1"
 TOTAL_BUDGET_USD = Decimal("10.00")
+USAGE_MULTIPLIER = Decimal("1.20")
 STARTS_AT = datetime(2026, 12, 14, tzinfo=timezone.utc)
 ENDS_AT = datetime(2027, 1, 9, tzinfo=timezone.utc)
 MAX_INPUT_TOKENS = 101_024
@@ -89,7 +89,7 @@ def _post_id(value):
 
 
 def model_priced_cost(model, input_tokens, output_tokens):
-    """Standard uncached estimate; never an invoice or a reusable refund."""
+    """Standard uncached estimate at the fixed campaign rates."""
     if not isinstance(model, str) or model not in _MODEL_PRICES:
         raise OpenAIBridgeBudgetUnavailable("Bridge model is not approved")
     input_price, output_price, maximum_output = _MODEL_PRICES[model]
@@ -108,6 +108,7 @@ def _request_cost(model, input_token_bound, max_output_tokens):
 
 
 MIN_PRIMARY_REQUEST_RESERVE_USD = model_priced_cost("gpt-4.1", INPUT_TOKEN_OVERHEAD, 8_192)
+MIN_PRIMARY_WITH_MARGIN_USD = MIN_PRIMARY_REQUEST_RESERVE_USD * USAGE_MULTIPLIER
 
 
 def _request_digest(value):
@@ -135,9 +136,10 @@ def _usage_for(model, usage, *, input_token_bound, max_output_tokens):
             or set(usage) != {"input_tokens", "output_tokens"}):
         raise OpenAIBridgeBudgetUnavailable("Bridge response usage is invalid")
     estimate = model_priced_cost(model, usage["input_tokens"], usage["output_tokens"])
-    if (usage["input_tokens"] > input_token_bound
-            or usage["output_tokens"] > max_output_tokens):
-        raise OpenAIBridgeBudgetUnavailable("Bridge usage exceeds its reservation")
+    # Successful calls on this route require nonempty input and output text.
+    if (not 0 < usage["input_tokens"] <= input_token_bound
+            or not 0 < usage["output_tokens"] <= max_output_tokens):
+        raise OpenAIBridgeBudgetUnavailable("Bridge usage is outside the reserved bounds")
     return {**usage, "uncached_estimate_usd": format(estimate, "f")}, estimate
 
 
@@ -148,6 +150,36 @@ _ROW_KEYS = frozenset({
 })
 
 
+@dataclass(frozen=True)
+class Allowance:
+    """Derived from authenticated rows. Never persist a separate, mutable balance."""
+
+    gross_reserved: Decimal
+    confirmed: Decimal
+    pending: Decimal
+
+    @property
+    def accounted(self):
+        return self.confirmed * USAGE_MULTIPLIER + self.pending
+
+    @property
+    def admission_room(self):
+        # All outstanding calls could settle simultaneously at their full
+        # bounds. Keep room for their margins before admitting another call.
+        return max(Decimal(0), TOTAL_BUDGET_USD - (self.confirmed + self.pending) * USAGE_MULTIPLIER)
+
+    def summary(self):
+        return {
+            "reserved_usd": format(self.gross_reserved, "f"),
+            "completed_receipt_estimate_usd": format(self.confirmed, "f"),
+            "completed_margin_usd": format(self.confirmed * (USAGE_MULTIPLIER - 1), "f"),
+            "unfinished_reserved_usd": format(self.pending, "f"),
+            "accounted_usd": format(self.accounted, "f"),
+            "remaining_usd": format(TOTAL_BUDGET_USD - self.accounted, "f"),
+            "admission_room_usd": format(self.admission_room, "f"),
+        }
+
+
 def _validate_state(state, *, current=None):
     policy = _policy()
     if (not isinstance(state, dict) or set(state) != {*policy, "requests"}
@@ -156,7 +188,7 @@ def _validate_state(state, *, current=None):
             or not isinstance(state["requests"], dict)
             or len(state["requests"]) > MAX_REQUESTS):
         raise OpenAIBridgeBudgetUnavailable("Bridge ledger policy or format is invalid")
-    used = Decimal("0")
+    gross = confirmed = pending = Decimal("0")
     blocked = set()
     for request_id, row in state["requests"].items():
         if (not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id)
@@ -176,6 +208,7 @@ def _validate_state(state, *, current=None):
             if row["completed_at"] is not None or row["usage"] is not None:
                 raise OpenAIBridgeBudgetUnavailable("Unfinished bridge reservation has a receipt")
             blocked.add(post_id)
+            pending += cost
         elif row["state"] == "complete":
             completed_at = _parse_time(row["completed_at"])
             if completed_at < reserved_at or (current is not None and completed_at > current):
@@ -184,17 +217,19 @@ def _validate_state(state, *, current=None):
             if (not isinstance(usage, dict)
                     or set(usage) != {"input_tokens", "output_tokens", "uncached_estimate_usd"}):
                 raise OpenAIBridgeBudgetUnavailable("Bridge completion receipt is invalid")
-            expected, _ = _usage_for(row["model"], {
+            expected, estimate = _usage_for(row["model"], {
                 "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"],
             }, input_token_bound=row["input_token_bound"], max_output_tokens=row["max_output_tokens"])
             if usage != expected:
                 raise OpenAIBridgeBudgetUnavailable("Bridge completion price is invalid")
+            confirmed += estimate
         else:
             raise OpenAIBridgeBudgetUnavailable("Bridge reservation state is invalid")
-        used += cost  # Both unfinished AND completed requests stay fully reserved.
-    if used > TOTAL_BUDGET_USD:
+        gross += cost
+    allowance = Allowance(gross, confirmed, pending)
+    if allowance.accounted > TOTAL_BUDGET_USD:
         raise OpenAIBridgeBudgetUnavailable("Bridge ledger exceeds its lifetime allocation")
-    return used, blocked
+    return allowance, blocked
 
 
 def _unique_pairs(pairs):
@@ -357,24 +392,23 @@ class OpenAIBridgeBudget:
             raise
         except Exception:
             raise OpenAIBridgeBudgetUnavailable("Bridge ledger read was not acknowledged") from None
-        used, blocked = _validate_state(state, current=current)
-        return state, sha, current, used, blocked
+        allowance, blocked = _validate_state(state, current=current)
+        return state, sha, current, allowance, blocked
 
     def preflight(self, post_id=None):
         if post_id is not None:
             self._require_clean_post(post_id)
         with self._io_lock:
-            _, _, _, used, blocked = self._load()
+            _, _, _, allowance, blocked = self._load()
             blocked |= self._abandoned_posts
             if post_id is not None and post_id in blocked:
                 raise OpenAIBridgeRequestUncertain("Bridge post has an unfinished model request; no resend")
-            if TOTAL_BUDGET_USD - used < MIN_PRIMARY_REQUEST_RESERVE_USD:
+            if allowance.admission_room < MIN_PRIMARY_WITH_MARGIN_USD:
                 raise OpenAIBridgeBudgetExhausted("OpenAI bridge cannot fund another primary model request")
             return {
                 "bridge_id": BRIDGE_ID,
                 "blocked_post_ids": sorted(blocked),
-                "remaining_usd": format(TOTAL_BUDGET_USD - used, "f"),
-                "reserved_usd": format(used, "f"),
+                **allowance.summary(),
                 "ceiling_usd": str(TOTAL_BUDGET_USD),
                 "expires_at": _time_text(ENDS_AT),
             }
@@ -384,11 +418,11 @@ class OpenAIBridgeBudget:
         _request_digest(request_digest)
         cost = _request_cost(model, input_token_bound, max_output_tokens)
         with self._io_lock:
-            state, sha, current, used, blocked = self._load()
+            state, sha, current, allowance, blocked = self._load()
             self._require_clean_post(post_id)
             if post_id in blocked:
                 raise OpenAIBridgeRequestUncertain("Bridge post has an unfinished model request; no resend")
-            if used + cost > TOTAL_BUDGET_USD:
+            if cost * USAGE_MULTIPLIER > allowance.admission_room:
                 raise OpenAIBridgeBudgetExhausted("OpenAI bridge lifetime allocation cannot fund this request")
             if len(state["requests"]) >= MAX_REQUESTS:
                 raise OpenAIBridgeBudgetUnavailable("OpenAI bridge request-record limit reached")
@@ -453,7 +487,7 @@ class OpenAIBridgeBudget:
             self._abandoned_posts.add(handle.post_id)
 
     def complete(self, handle, usage):
-        """Record validated usage without reducing the original reservation."""
+        """Settle through a durable receipt while preserving the original bound."""
         with self._permit_lock:
             expected = dict(self._issued_handle(handle, require_authorized=True))
         self._require_clean_post(handle.post_id)

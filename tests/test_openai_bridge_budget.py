@@ -76,6 +76,12 @@ class BridgeBudgetTests(unittest.TestCase):
         self.assertEqual(cost, Decimal("0.00006"))
         return handle
 
+    def settle_max(self, post_id, *, input_tokens=92_232):
+        handle = self.reserve(post_id, input_tokens=input_tokens)
+        self.budget.authorize_send(handle)
+        self.budget.complete(handle, {"input_tokens": input_tokens, "output_tokens": 8_192})
+        return handle
+
     def test_construction_and_price_estimate_do_not_touch_state(self):
         self.assertEqual(self.storage.revision, 0)
         self.assertEqual(bridge.model_priced_cost("gpt-4.1", 101_024, 8_192), Decimal("0.267584"))
@@ -93,7 +99,7 @@ class BridgeBudgetTests(unittest.TestCase):
             self.reserve()
         self.assertEqual(self.storage.save_calls, 1)
 
-    def test_complete_keeps_full_reservation_across_restart_and_new_month(self):
+    def test_complete_preserves_bound_and_settles_once_across_restart_and_new_month(self):
         self.now = datetime(2026, 12, 31, 23, 59, tzinfo=timezone.utc)
         handle = self.spend()
         row = self.storage.state["requests"][handle.request_id]
@@ -103,7 +109,10 @@ class BridgeBudgetTests(unittest.TestCase):
         restarted = bridge.OpenAIBridgeBudget(self.storage, clock=lambda: self.now)
         status = restarted.preflight(10)
         self.assertEqual(Decimal(status["reserved_usd"]), Decimal("0.25"))
-        self.assertEqual(Decimal(status["remaining_usd"]), Decimal("9.75"))
+        self.assertEqual(Decimal(status["accounted_usd"]), Decimal("0.000072"))
+        self.assertEqual(Decimal(status["remaining_usd"]), Decimal("9.999928"))
+        self.assertEqual(Decimal(status["completed_margin_usd"]), Decimal("0.000012"))
+        self.assertEqual(status["remaining_usd"], status["admission_room_usd"])
         self.assertEqual(status["blocked_post_ids"], [])
         restarted.assert_publishable(10)
 
@@ -113,6 +122,24 @@ class BridgeBudgetTests(unittest.TestCase):
         self.assertNotEqual(first.request_id, second.request_id)
         self.assertEqual(first.request_digest, second.request_digest)
         self.assertEqual(Decimal(self.budget.preflight()["reserved_usd"]), Decimal("0.50"))
+        self.assertEqual(Decimal(self.budget.preflight()["accounted_usd"]), Decimal("0.000144"))
+
+    def test_original_rows_survive_gross_bounds_exceeding_ten_without_reinitialization(self):
+        for post_id in range(1, 41):
+            self.spend(post_id)
+        original = copy.deepcopy(self.storage.state)
+        restarted = bridge.OpenAIBridgeBudget(self.storage, clock=lambda: NOW)
+        status = restarted.preflight()
+        self.assertEqual(Decimal(status["reserved_usd"]), Decimal("10"))
+        self.assertEqual(Decimal(status["remaining_usd"]), Decimal("9.99712"))
+        self.assertEqual(self.storage.state, original)
+        self.assertEqual(self.storage.save_calls, 80)
+        self.spend(41, budget=restarted)
+        again = restarted.preflight()
+        self.assertEqual(Decimal(again["reserved_usd"]), Decimal("10.25"))
+        self.assertEqual(Decimal(again["accounted_usd"]), Decimal("0.002952"))
+        for key, row in original["requests"].items():
+            self.assertEqual(self.storage.state["requests"][key], row)
 
     def test_uncertain_request_remains_spent_and_quarantined_after_restart(self):
         handle = self.reserve()
@@ -126,7 +153,12 @@ class BridgeBudgetTests(unittest.TestCase):
         with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
             restarted.assert_publishable(10)
         self.reserve(11, budget=restarted)
-        self.assertEqual(Decimal(restarted.preflight()["reserved_usd"]), Decimal("0.50"))
+        status = restarted.preflight()
+        self.assertEqual(Decimal(status["reserved_usd"]), Decimal("0.50"))
+        self.assertEqual(Decimal(status["unfinished_reserved_usd"]), Decimal("0.50"))
+        self.assertEqual(Decimal(status["accounted_usd"]), Decimal("0.50"))
+        self.assertEqual(Decimal(status["remaining_usd"]), Decimal("9.50"))
+        self.assertEqual(Decimal(status["admission_room_usd"]), Decimal("9.40"))
 
     def test_lost_reservation_ack_never_issues_permit_even_if_put_committed(self):
         for fault in ("before", "after"):
@@ -144,7 +176,7 @@ class BridgeBudgetTests(unittest.TestCase):
                 self.assertEqual(status["blocked_post_ids"], [10] if fault == "after" else [])
                 self.assertEqual(len(storage.state["requests"]), 1 if fault == "after" else 0)
 
-    def test_lost_completion_ack_blocks_current_post_and_never_refunds(self):
+    def test_lost_completion_ack_blocks_current_post_even_with_a_persisted_receipt(self):
         handle = self.reserve()
         self.budget.authorize_send(handle)
         self.storage.lose_ack = "after"
@@ -156,6 +188,19 @@ class BridgeBudgetTests(unittest.TestCase):
         with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
             self.reserve()
         self.assertEqual(Decimal(self.budget.preflight()["reserved_usd"]), Decimal("0.25"))
+        restarted = bridge.OpenAIBridgeBudget(self.storage, clock=lambda: NOW)
+        self.assertEqual(Decimal(restarted.preflight()["accounted_usd"]), Decimal("0.000072"))
+
+    def test_lost_completion_without_durable_receipt_keeps_entire_hold(self):
+        handle = self.reserve()
+        self.budget.authorize_send(handle)
+        self.storage.lose_ack = "before"
+        with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
+            self.budget.complete(handle, {"input_tokens": 10, "output_tokens": 5})
+        restarted = bridge.OpenAIBridgeBudget(self.storage, clock=lambda: NOW)
+        self.assertEqual(Decimal(restarted.preflight()["accounted_usd"]), Decimal("0.25"))
+        with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
+            self.reserve(budget=restarted)
 
     def test_invalid_or_unissued_or_reused_handles_never_complete(self):
         handle = self.reserve()
@@ -182,6 +227,8 @@ class BridgeBudgetTests(unittest.TestCase):
             {"input_tokens": 10, "output_tokens": 8_193},
             {"input_tokens": 92_233, "output_tokens": 5},
             {"input_tokens": -1, "output_tokens": 5},
+            {"input_tokens": 0, "output_tokens": 5},
+            {"input_tokens": 10, "output_tokens": 0},
             {"input_tokens": 10, "output_tokens": float("nan")},
         ):
             with self.subTest(usage=usage):
@@ -192,43 +239,69 @@ class BridgeBudgetTests(unittest.TestCase):
             self.budget.assert_publishable(10)
 
     def test_fixed_cap_refuses_next_post_and_completed_last_forecast_can_publish(self):
-        for post_id in range(1, 41):
-            self.spend(post_id)
-        self.assertEqual(sum(Decimal(r["reserved_usd"]) for r in self.storage.state["requests"].values()), Decimal("10"))
+        for post_id in range(1, 34):
+            self.settle_max(post_id)
+        # 33 * 0.30 + 0.083334 * 1.20 = 10.0000008. One token less fits.
         with self.assertRaises(bridge.OpenAIBridgeBudgetExhausted):
-            self.reserve(41)
+            self.reserve(34, input_tokens=8_899)
+        self.settle_max(34, input_tokens=8_898)
+        amounts, _ = bridge._validate_state(self.storage.state)
+        self.assertEqual(amounts.accounted, Decimal("9.9999984"))
+        with self.assertRaises(bridge.OpenAIBridgeBudgetExhausted):
+            self.reserve(35)
         with self.assertRaises(bridge.OpenAIBridgeBudgetExhausted):
             self.budget.preflight()
-        self.budget.assert_publishable(40)
-        self.assertEqual(len(self.storage.state["requests"]), 40)
+        self.budget.assert_publishable(34)
+        self.assertEqual(len(self.storage.state["requests"]), 34)
+
+    def test_pending_call_near_cap_protects_its_possible_margin_until_settlement(self):
+        for post_id in range(1, 33):
+            self.settle_max(post_id)
+        handle = self.reserve(33)
+        self.budget.authorize_send(handle)
+        other = bridge.OpenAIBridgeBudget(self.storage, clock=lambda: NOW)
+        status = other.preflight(34)
+        self.assertEqual(Decimal(status["unfinished_reserved_usd"]), Decimal("0.25"))
+        self.assertEqual(Decimal(status["remaining_usd"]), Decimal("0.15"))
+        self.assertEqual(Decimal(status["admission_room_usd"]), Decimal("0.10"))
+        # A $0.10 request needs $0.12. The outstanding call could still
+        # consume its full $0.25 plus $0.05 in margin.
+        revision = self.storage.revision
+        with self.assertRaises(bridge.OpenAIBridgeBudgetExhausted):
+            self.reserve(34, budget=other, input_tokens=17_232)
+        self.assertEqual(self.storage.revision, revision)
+        self.budget.complete(handle, {"input_tokens": 10, "output_tokens": 5})
+        self.spend(34, budget=other, input_tokens=17_232)
+        self.assertEqual(Decimal(other.preflight()["accounted_usd"]), Decimal("9.600144"))
 
     def test_start_preflight_stops_before_search_when_primary_request_cannot_fit(self):
-        for post_id in range(1, 40):
-            self.spend(post_id)
-        # $0.20 leaves $0.05, below the minimum bounded primary call $0.067584.
-        self.spend(40, input_tokens=67_232)
+        for post_id in range(1, 34):
+            self.settle_max(post_id)
+        self.budget.reserve(40, DIGEST, "gpt-4o-mini", 101_024, 16_384)
         with self.assertRaises(bridge.OpenAIBridgeBudgetExhausted):
             self.budget.preflight(41)
-        self.budget.assert_publishable(40)
+        self.budget.assert_publishable(33)
         self.assertEqual(bridge.MIN_PRIMARY_REQUEST_RESERVE_USD, Decimal("0.067584"))
+        self.assertEqual(bridge.MIN_PRIMARY_WITH_MARGIN_USD, Decimal("0.0811008"))
 
     def test_shared_manager_concurrency_cannot_overspend(self):
         def attempt(post_id):
             try:
-                self.spend(post_id)
+                self.settle_max(post_id)
                 return "complete"
             except bridge.OpenAIBridgeBudgetExhausted:
                 return "exhausted"
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(pool.map(attempt, range(1, 46)))
-        self.assertEqual(results.count("complete"), 40)
-        self.assertEqual(results.count("exhausted"), 5)
-        self.assertEqual(len(self.storage.state["requests"]), 40)
+        self.assertEqual(results.count("complete"), 33)
+        self.assertEqual(results.count("exhausted"), 12)
+        self.assertEqual(len(self.storage.state["requests"]), 33)
+        self.assertEqual(bridge._validate_state(self.storage.state)[0].accounted, Decimal("9.90"))
         self.assertTrue(all(row["state"] == "complete" for row in self.storage.state["requests"].values()))
 
     def test_independent_managers_racing_cas_issue_only_one_remaining_permit(self):
-        for post_id in range(1, 40):
-            self.spend(post_id)
+        for post_id in range(1, 33):
+            self.settle_max(post_id)
         self.storage.load_barrier = threading.Barrier(2)
         first = bridge.OpenAIBridgeBudget(self.storage, clock=lambda: NOW)
         second = bridge.OpenAIBridgeBudget(self.storage, clock=lambda: NOW)
@@ -242,8 +315,10 @@ class BridgeBudgetTests(unittest.TestCase):
             handles = [future.result(timeout=5) for future in futures]
         self.storage.load_barrier = None
         self.assertEqual(sum(handle is not None for handle in handles), 1)
-        self.assertEqual(len(self.storage.state["requests"]), 40)
-        self.assertEqual(sum(Decimal(r["reserved_usd"]) for r in self.storage.state["requests"].values()), Decimal("10"))
+        self.assertEqual(len(self.storage.state["requests"]), 33)
+        amounts, _ = bridge._validate_state(self.storage.state)
+        self.assertEqual(amounts.accounted, Decimal("9.85"))
+        self.assertEqual(amounts.admission_room, Decimal("0.10"))
 
     def test_abandon_does_not_wait_for_in_flight_completion_write(self):
         handle = self.reserve()
@@ -259,7 +334,7 @@ class BridgeBudgetTests(unittest.TestCase):
             with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
                 future.result(timeout=3)
         # A conclusive provider receipt can have persisted, but cancellation
-        # still denies publication/further calls in this process, without refund.
+        # still denies publication/further calls in this process.
         with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
             self.budget.assert_publishable(10)
         self.assertEqual(self.storage.state["requests"][handle.request_id]["reserved_usd"], "0.25")

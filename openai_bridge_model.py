@@ -192,8 +192,8 @@ def _validated_completion(response: Any, model: str, input_bound: int,
     if (type(usage) is not dict
             or any(type(usage.get(name)) is not int for name in (
                 "prompt_tokens", "completion_tokens", "total_tokens"))
-            or not 0 <= usage["prompt_tokens"] <= input_bound
-            or not 0 <= usage["completion_tokens"] <= output_limit
+            or not 0 < usage["prompt_tokens"] <= input_bound
+            or not 0 < usage["completion_tokens"] <= output_limit
             or usage["total_tokens"] != usage["prompt_tokens"] + usage["completion_tokens"]):
         raise OpenAiBridgeModelError("openai_bridge_invalid_usage")
     return message["content"], {

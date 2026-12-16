@@ -32,8 +32,11 @@ MAX_GITHUB_GETS = 4
 FOCUS_POST_ID = 47095
 MODE = "openai_lifetime_allowance_readonly_audit"
 LIMITATIONS = (
-    "Reservations are conservative application allowances, not billed charges or "
-    "an OpenAI grant balance. An unfinished reservation does not establish whether "
+    "reserved_usd is the historical sum of request bounds. accounted_usd includes "
+    "uncached usage plus 20% for completed receipts and full unfinished reservations. "
+    "Admission also protects the potential margin on unfinished requests. These "
+    "application amounts do not establish billing or grant balance. An unfinished "
+    "reservation does not establish whether "
     "a request reached the provider or was billed. A completed receipt does not "
     "prove Metaculus publication. No retry, reset or additional spending is authorized."
 )
@@ -63,13 +66,18 @@ class GetOnlyBridgeSession:
         return self.transport.request(method, url, **kwargs)
 
 
-def _counts(rows):
+def _counts(rows, *, allowance=None):
     completed = [row for row in rows if row["state"] == "complete"]
     unfinished = [row for row in rows if row["state"] == "reserved"]
-    return {
+    counts = {
         "requests": len(rows),
         "completed_requests": len(completed),
         "unfinished_requests": len(unfinished),
+    }
+    if allowance is not None:
+        return {**counts, **allowance.summary()}
+    return {
+        **counts,
         "reserved_usd": format(sum((Decimal(row["reserved_usd"]) for row in rows), Decimal(0)), "f"),
         "completed_receipt_estimate_usd": format(sum((
             Decimal(row["usage"]["uncached_estimate_usd"]) for row in completed
@@ -87,7 +95,7 @@ def audit_store(store, *, current=None):
     if first_sha != second_sha or state != after:
         raise GitHubStateError("Allowance audit refused a changing sidecar")
     now = _stamp(current if current is not None else datetime.now(timezone.utc))
-    used, blocked = _validate_state(state, current=now)
+    allowance, blocked = _validate_state(state, current=now)
     rows = list(state["requests"].values())
     focus = [row for row in rows if row["post_id"] == FOCUS_POST_ID]
     unfinished = [row for row in focus if row["state"] == "reserved"]
@@ -99,11 +107,10 @@ def audit_store(store, *, current=None):
         "sidecar_unchanged_on_second_read": True,
         "registered_campaign_authenticated": True,
         "lifetime_reservation_limit_usd": str(TOTAL_BUDGET_USD),
-        "remaining_usd": format(TOTAL_BUDGET_USD - used, "f"),
         "expires_at_utc": _time_text(ENDS_AT),
         "campaign_started": now >= STARTS_AT,
         "campaign_expired": now >= ENDS_AT,
-        **_counts(rows),
+        **_counts(rows, allowance=allowance),
         "blocked_post_count": len(blocked),
         "focus_post": {
             "post_id": FOCUS_POST_ID,
