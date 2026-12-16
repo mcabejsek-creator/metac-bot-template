@@ -174,8 +174,37 @@ class ActionsConfigurationTests(OfflineTestCase):
         self.assertEqual(marker["run"], "echo 'New forecasting paused by the configured funding policy; no successor requested.'")
         self.assertNotIn("env", marker)
         self.assertNotIn("${{", marker["run"])
-        self.assertEqual(steps.index(marker), steps.index(bot) + 1)
+        cooldown = next(s for s in steps if s.get("id") == "inventory_cooldown")
+        index = next(s for s in steps if s.get("id") == "inventory_hold")
+        self.assertEqual(steps.index(index), steps.index(bot) + 1)
+        self.assertEqual(steps.index(cooldown), steps.index(index) + 1)
+        self.assertEqual(steps.index(marker), steps.index(cooldown) + 1)
         self.assertIn("steps.bot.outputs.funding_status != 'paused'", steps[-1]["if"])
+
+    def test_inventory_rate_limit_receipt_is_scoped_to_failed_bot_without_publication(self):
+        steps = self.workflows["run_bot_automatic.yaml"]["jobs"]["forecast_job"]["steps"]
+        marker = next(step for step in steps if step.get("id") == "inventory_cooldown")
+        index = next(step for step in steps if step.get("id") == "inventory_hold")
+        self.assertEqual(marker["name"], "Initial Metaculus inventory rate limited")
+        self.assertEqual(index["name"], "Index active Metaculus Retry-After")
+        condition = ("${{ failure() && !cancelled() && steps.offline_checks.outcome == 'success' && "
+                     "steps.bot.outcome == 'failure' && steps.bot.outputs.inventory_retry_epoch != '' && "
+                     "steps.bot.outputs.verified_forecasts == '' && steps.bot.outputs.funding_status == '' && ")
+        self.assertEqual(" ".join(index["if"].split()), condition + "steps.bot.outputs.inventory_hold_days != '' }}")
+        self.assertEqual(" ".join(marker["if"].split()),
+                         condition + "((steps.bot.outputs.inventory_hold_days == '' && steps.inventory_hold.outcome == 'skipped') || "
+                         "(steps.bot.outputs.inventory_hold_days != '' && steps.inventory_hold.outcome == 'success')) }}")
+        self.assertEqual(marker["uses"], "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02")
+        self.assertEqual(marker["with"], {
+            "name": "vrchcab-inventory-cooldown-v1-${{ github.run_id }}-${{ github.run_attempt }}-${{ steps.bot.outputs.inventory_retry_epoch }}",
+            "path": "${{ runner.temp }}/vrchcab-inventory-cooldown.txt",
+            "if-no-files-found": "error", "retention-days": "90",
+        })
+        self.assertNotIn("continue-on-error", marker)
+        self.assertNotIn("continue-on-error", index)
+        self.assertEqual(index["uses"], marker["uses"])
+        self.assertEqual(index["with"], dict(marker["with"], name="vrchcab-inventory-provider-hold-v1",
+                                           **{"retention-days": "${{ steps.bot.outputs.inventory_hold_days }}"}))
 
     def test_stalled_recovery_extends_existing_recovery_without_model_credentials(self):
         workflow = self.workflows["recover_automatic_startup.yaml"]

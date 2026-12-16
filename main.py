@@ -53,7 +53,7 @@ from research_safety import agent_research, validate_research_text
 from forecast_validation import ForecastValidationMixin, structure_output, validate_question, ForecastValidationError
 from question_context import TARGET_PERIOD_NOTE, QuestionContextMixin, effective_close, measurement_context, utc_date
 from bounded_open_question_selection import (
-    BoundedPostReader, deduplicate_tournaments, scan_open_tournament,
+    BoundedPostReader, InventoryRateLimited, deduplicate_tournaments, scan_open_tournament,
 )
 
 dotenv.load_dotenv()
@@ -976,13 +976,18 @@ async def forecast_for_mode(template_bot, run_mode, *, first_live_post_id=None, 
             # Complete BOTH bounded inventories before any forecast or paid model call.
             # If any page is ambiguous, fail closed and publish nothing.
             reader = BoundedPostReader(template_bot.metaculus_client)
-            seasonal_questions = scan_open_tournament(
-                template_bot.metaculus_client, 33121, read_page=reader,
-            )
-            minibench_questions = scan_open_tournament(
-                template_bot.metaculus_client, client.CURRENT_MINIBENCH_ID,
-                read_page=reader,
-            )
+            try:
+                seasonal_questions = scan_open_tournament(
+                    template_bot.metaculus_client, 33121, read_page=reader,
+                )
+                minibench_questions = scan_open_tournament(
+                    template_bot.metaculus_client, client.CURRENT_MINIBENCH_ID,
+                    read_page=reader,
+                )
+            except InventoryRateLimited as error:
+                if automatic_one:
+                    error.record_initial_scan()
+                raise
             seasonal_questions, minibench_questions = deduplicate_tournaments(
                 seasonal_questions, minibench_questions,
             )

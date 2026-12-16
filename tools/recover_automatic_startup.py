@@ -14,6 +14,11 @@ import re
 import urllib.error
 import urllib.request
 
+if __package__:
+    from .inventory_provider_holds import active_provider_hold, retry_epoch
+else:  # GitHub Actions invokes this file as a script.
+    from inventory_provider_holds import active_provider_hold, retry_epoch
+
 
 REPOSITORY = "mcabejsek-creator/metac-bot-template"
 WORKFLOW = "run_bot_automatic.yaml"
@@ -30,6 +35,8 @@ WAKE_PATHS = {
     ".github/workflows/review_bot.yaml",
 }
 MAX_BYTES = 5_000_000
+HOLD_INDEX_STEP = "Index active Metaculus Retry-After"
+RATE_LIMIT_STEP = "Initial Metaculus inventory rate limited"
 FUNDING_PAUSED_STEP = "Forecast funding paused"
 LEGACY_FUNDING_PAUSED_STEP = "Sponsored funding paused"
 ACTIVE = {"queued", "in_progress", "waiting", "pending", "requested"}
@@ -85,6 +92,13 @@ class GitHub(GitHubActions):
 
     def jobs(self, run_id):
         return self._request("/actions/runs/" + str(run_id) + "/jobs?per_page=1")
+
+    def provider_hold(self, now, workflow_id):
+        return active_provider_hold(self, now=now, repository=REPOSITORY, workflow_id=workflow_id,
+                                    workflow_path=WORKFLOW_PATH, error=RecoveryUnavailable)
+
+    def artifacts(self, run_id):
+        return self._request(f"/actions/runs/{run_id}/artifacts?per_page=3")
 
     def recent_runs(self):
         return self._request("/actions/workflows/" + WORKFLOW + "/runs?branch=main&per_page=100")
@@ -178,6 +192,8 @@ def recover(environ=None, *, event=None, api=None, now=None):
     jobs = api.jobs(source_id)
     if type(jobs.get("total_count")) is not int or jobs["total_count"] != 0 or jobs.get("jobs") != []:
         raise RecoveryUnavailable("Recovery requires proof that no source job existed")
+    if api.provider_hold(now, source["workflow_id"]) is not None:
+        return {"status": "provider_retry_after_active", "source_run_id": source_id}
     page = api.recent_runs()
     runs, total = page.get("workflow_runs"), page.get("total_count")
     if (not isinstance(runs, list) or not runs or len(runs) > 100
@@ -319,25 +335,25 @@ def _same_run(a, b):
                 "status", "conclusion", "created_at", "updated_at"))
 
 
-def _safe_finished_job(source, envelope):
+def _finished_job_kind(source, envelope):
     if not isinstance(envelope, dict):
         raise RecoveryUnavailable("Automatic job evidence unavailable")
     count, jobs = envelope.get("total_count"), envelope.get("jobs")
     if type(count) is not int or not isinstance(jobs, list):
         raise RecoveryUnavailable("Automatic job inventory malformed")
     if source["conclusion"] == "startup_failure":
-        return count == 0 and jobs == []
+        return "ordinary" if count == 0 and jobs == [] else None
     if count != 1 or len(jobs) != 1:
-        return False
+        return None
     job = jobs[0]
     if (not isinstance(job, dict) or type(job.get("run_id")) is not int
             or job["run_id"] != source["id"] or job.get("name") != "forecast_job"
             or job.get("status") != "completed"
             or job.get("conclusion") != source["conclusion"]):
-        return False
+        return None
     steps = job.get("steps")
     if not isinstance(steps, list):
-        return False
+        return None
     # A completed process may have deliberately paused before any model or
     # publication work. Never interpret that success as permission to recover.
     # Accept a skipped current or legacy marker. Old revisions have no marker;
@@ -346,18 +362,57 @@ def _safe_finished_job(source, envelope):
               and step.get("name") in (FUNDING_PAUSED_STEP, LEGACY_FUNDING_PAUSED_STEP)]
     if (len(paused) > 1 or paused and
             (paused[0].get("status") != "completed" or paused[0].get("conclusion") != "skipped")):
-        return False
+        return None
     expected = {"Offline publication regressions": "success", "Run bot": "success",
                 "Queue next automatic pass": source["conclusion"]}
+    markers = [step for step in steps if isinstance(step, dict) and step.get("name") == RATE_LIMIT_STEP]
+    kind = "ordinary"
+    if markers:
+        if len(markers) != 1 or markers[0].get("status") != "completed":
+            return None
+        if markers[0].get("conclusion") == "success":
+            if (source["conclusion"] != "failure" or len(paused) != 1
+                    or paused[0].get("name") != FUNDING_PAUSED_STEP):
+                return None
+            if not all(isinstance(step, dict) and step.get("status") == "completed"
+                       and (step.get("name") == "Run bot" or step.get("conclusion") in {"success", "skipped"})
+                       for step in steps):
+                return None
+            index_steps = [step for step in steps if step.get("name") == HOLD_INDEX_STEP]
+            if (len(index_steps) != 1 or index_steps[0].get("conclusion") not in {"success", "skipped"}
+                    or type(job.get("run_attempt")) is not int or job["run_attempt"] != 1
+                    or job.get("head_sha") != source["head_sha"]):
+                return None
+            indexed = index_steps[0]["conclusion"] == "success"
+            expected = {"Offline publication regressions": "success", "Run bot": "failure",
+                        HOLD_INDEX_STEP: index_steps[0]["conclusion"], RATE_LIMIT_STEP: "success", FUNDING_PAUSED_STEP: "skipped",
+                        "Save encrypted comparison input after verified publication": "skipped",
+                        "Request isolated comparison for encrypted input": "skipped",
+                        "Queue next automatic pass": "success"}
+            kind = "indexed_inventory_rate_limited" if indexed else "inventory_rate_limited"
+        elif markers[0].get("conclusion") != "skipped":
+            return None
     numbers = []
     for name, conclusion in expected.items():
         matching = [step for step in steps if isinstance(step, dict) and step.get("name") == name]
         if (len(matching) != 1 or matching[0].get("status") != "completed"
                 or matching[0].get("conclusion") != conclusion
                 or type(matching[0].get("number")) is not int or matching[0]["number"] <= 0):
-            return False
+            return None
         numbers.append(matching[0]["number"])
-    return numbers == sorted(set(numbers))
+    return kind if numbers == sorted(set(numbers)) else None
+
+
+def _inventory_probe_delay(runs):
+    # During an ongoing outage, increase the spacing of fresh checks. Count
+    # every consecutive failed production run conservatively. Only the latest
+    # failure's positive pre-effect proof can authorize the actual dispatch.
+    failures = 0
+    for run in sorted(runs, key=lambda row: row["id"], reverse=True)[:4]:
+        if run.get("conclusion") != "failure":
+            break
+        failures += 1
+    return STALE_AFTER * 2 ** (max(1, failures) - 1)
 
 
 def _active_in_state(api, state, workflow_id):
@@ -398,7 +453,7 @@ def _active_in_state(api, state, workflow_id):
 
 
 def recover_stale(environ=None, *, event=None, api=None, now=None):
-    """At most sixteen fixed GETs, one fresh dispatch, no POST retry.
+    """Bounded GETs, one fresh dispatch, no POST retry.
 
     Repeated wakeups are fresh observations, not replay of a model or
     publication operation. The existing production lock/journal and budget
@@ -417,7 +472,8 @@ def recover_stale(environ=None, *, event=None, api=None, now=None):
     workflow_id = _workflow_id(api.workflow())
     if workflow_id is None:
         return {"status": "automatic_workflow_not_active"}
-    source, reason = _stale_candidate(api.recent_runs(), workflow_id, clock())
+    recent = api.recent_runs()
+    source, reason = _stale_candidate(recent, workflow_id, clock())
     if source is None:
         return {"status": reason}
     direct = api.run(source["id"])
@@ -427,17 +483,33 @@ def recover_stale(environ=None, *, event=None, api=None, now=None):
     # Do not automatically recover from a failed model/publication or offline
     # guard step. A successful inventory with a failed successor is safe to
     # replace with a new normal pass; no old run or artifact is replayed.
-    if not _safe_finished_job(source, api.jobs(source["id"])):
+    kind = _finished_job_kind(source, api.jobs(source["id"]))
+    if kind is None:
         return {"status": "latest_job_not_safe_for_recovery"}
+    rate_limited = kind in {"inventory_rate_limited", "indexed_inventory_rate_limited"}
+    if rate_limited:
+        deadline = retry_epoch(source, api.artifacts(source["id"]),
+                               expect_index=kind == "indexed_inventory_rate_limited",
+                               error=RecoveryUnavailable)
+        now_utc = clock()
+        if (now_utc.timestamp() < deadline or
+                now_utc - _time(source["updated_at"]) < _inventory_probe_delay(recent["workflow_runs"])):
+            return {"status": "inventory_rate_limit_cooldown", "source_run_id": source["id"]}
+    if api.provider_hold(clock(), workflow_id) is not None:
+        return {"status": "provider_retry_after_active", "source_run_id": source["id"]}
     # Check even older active runs outside the bounded recent-history page.
     for state in sorted(ACTIVE):
         if _active_in_state(api, state, workflow_id):
             return {"status": "automatic_run_active"}
-    final, reason = _stale_candidate(api.recent_runs(), workflow_id, clock())
+    final_page = api.recent_runs()
+    final, reason = _stale_candidate(final_page, workflow_id, clock())
     if final is None:
         return {"status": reason}
     if not _same_run(source, final):
         return {"status": "automatic_run_changed"}
+    if (rate_limited and clock() - _time(final["updated_at"])
+            < _inventory_probe_delay(final_page["workflow_runs"])):
+        return {"status": "inventory_rate_limit_cooldown", "source_run_id": source["id"]}
     if _workflow_id(api.workflow()) != workflow_id:
         return {"status": "automatic_workflow_changed"}
     # Single new dispatch; an ambiguous result ends this check immediately.

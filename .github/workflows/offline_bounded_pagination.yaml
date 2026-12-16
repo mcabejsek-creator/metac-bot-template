@@ -38,6 +38,8 @@ on:
       - "tools/queue_next_automatic.py"
       - "tests/test_queue_next_automatic.py"
       - "tools/recover_automatic_startup.py"
+      - "tools/inventory_provider_holds.py"
+      - "tests/test_inventory_provider_holds.py"
       - "tests/test_recover_automatic_startup.py"
       - "tools/ensure_daily_review.py"
       - "tests/test_ensure_daily_review.py"

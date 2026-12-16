@@ -7,7 +7,7 @@ import unittest
 import urllib.error
 
 from tools.recover_automatic_startup import (
-    CLOCK_BRANCH, CLOCK_PATH,
+    CLOCK_BRANCH, CLOCK_PATH, RATE_LIMIT_STEP, HOLD_INDEX_STEP,
     FUNDING_PAUSED_STEP, LEGACY_FUNDING_PAUSED_STEP, GitHub, RECOVERY_PATH, REPOSITORY, ROOT, RecoveryUnavailable,
     WORKFLOW, WORKFLOW_PATH, _NoRedirect, recover, recover_stale, ACTIVE, WAKE_PATHS, STALE_AFTER,
 )
@@ -47,6 +47,7 @@ class FakeGitHub:
         self.total = None
         self.gets, self.posts = [], 0
         self.dispatch_error = None
+        self.active_hold = None
 
     def run(self, ident):
         self.gets.append(("run", ident))
@@ -60,6 +61,10 @@ class FakeGitHub:
         self.gets.append(("recent", None))
         return {"total_count": len(self.runs) if self.total is None else self.total,
                 "workflow_runs": self.runs}
+
+    def provider_hold(self, now, workflow_id):
+        self.gets.append(("provider_hold", workflow_id))
+        return self.active_hold
 
     def dispatch(self):
         self.posts += 1
@@ -77,7 +82,7 @@ class RecoveryTests(unittest.TestCase):
         result = self.attempt(api)
         self.assertEqual(result["status"], "one_fresh_automatic_run_requested")
         self.assertEqual(result["ref"], "main")
-        self.assertEqual(api.gets, [("run", 200), ("jobs", 200), ("recent", None)])
+        self.assertEqual(api.gets, [("run", 200), ("jobs", 200), ("provider_hold", 123), ("recent", None)])
         self.assertEqual(api.posts, 1)
 
     def test_wrong_context_event_or_source_never_dispatches(self):
@@ -258,7 +263,7 @@ class StaleRecoveryTests(unittest.TestCase):
         api = StaleGitHub()
         self.assertEqual(self.attempt(api)["status"], "one_fresh_automatic_run_requested")
         self.assertEqual(api.posts, 1)
-        self.assertEqual(len(api.gets), 11)
+        self.assertEqual(len(api.gets), 12)
         self.assertEqual(api.gets[-2:], [("recent", None), ("workflow", None)])
 
     def test_successful_run_with_no_later_run_can_recover(self):
@@ -280,7 +285,7 @@ class StaleRecoveryTests(unittest.TestCase):
         self.assertEqual(result, {"status": "one_fresh_automatic_run_requested",
             "source_run_id": 200, "workflow": WORKFLOW, "ref": "main"})
         self.assertEqual(api.posts, 1)
-        self.assertEqual(len(api.gets), 11)
+        self.assertEqual(len(api.gets), 12)
         self.assertNotIn(700, [key for _, key in api.gets])
 
     def test_crossed_monitor_and_clock_events_fail_before_gets(self):
@@ -514,6 +519,170 @@ class StaleRecoveryTests(unittest.TestCase):
                 self.attempt(api, env=env)
             self.assertEqual(api.gets, [])
             self.assertEqual(api.posts, 0)
+
+    def throttled(self, *, minutes=60, cooldown_minutes=0):
+        api = StaleGitHub("failure")
+        timestamp = (NOW - timedelta(minutes=minutes)).isoformat()
+        api.source.update(updated_at=timestamp, created_at=timestamp)
+        for key in ("repository", "head_repository"):
+            api.source[key]["id"] = 1234
+        api.runs = [copy.deepcopy(api.source)]
+        job = api.jobs_result["jobs"][0]
+        job.update(run_attempt=1, head_sha=api.source["head_sha"])
+        steps = job["steps"]
+        steps[1]["conclusion"] = "failure"
+        steps[2]["conclusion"] = "success"
+        steps[2]["number"] = 13
+        for number, (name, outcome) in enumerate((
+                (HOLD_INDEX_STEP, "skipped"), (RATE_LIMIT_STEP, "success"), (FUNDING_PAUSED_STEP, "skipped"),
+                ("Save encrypted comparison input after verified publication", "skipped"),
+                ("Request isolated comparison for encrypted input", "skipped")), start=8):
+            steps.insert(number - 6, {"name": name, "number": number, "conclusion": outcome,
+                                      "status": "completed"})
+        epoch = int((NOW + timedelta(minutes=cooldown_minutes)).timestamp())
+        artifact = {"id": 19, "name": f"vrchcab-inventory-cooldown-v1-200-1-{epoch}",
+                    "expired": False, "size_in_bytes": 175, "workflow_run": {
+                        "id": 200, "repository_id": 1234, "head_repository_id": 1234,
+                        "head_branch": "main", "head_sha": api.source["head_sha"]}}
+        api.proof = {"total_count": 1, "artifacts": [artifact]}
+        def artifacts(run_id):
+            self.assertEqual(run_id, api.source["id"])
+            api.gets.append(("artifacts", run_id))
+            return api.proof
+        api.artifacts = artifacts
+        return api
+
+    def test_first_marked_pre_effect_429_can_wake_only_after_both_clocks(self):
+        for age, delay, expected in ((44, 0, "automatic_run_recent"),
+                (45, 1, "inventory_rate_limit_cooldown"),
+                (45, 0, "one_fresh_automatic_run_requested")):
+            api = self.throttled(minutes=age, cooldown_minutes=delay)
+            with self.subTest(age=age, delay=delay):
+                result = self.attempt(api, env=environment(), payload=self.clock_event())
+                self.assertEqual(result["status"], expected)
+                self.assertEqual(api.posts, int(expected == "one_fresh_automatic_run_requested"))
+
+    def test_explicit_header_requires_matching_completed_index_and_scoped_receipt(self):
+        for state in ("complete", "index_gone_after_deadline", "index_gone_before_deadline",
+                      "expired_index", "extra", "failed", "rerun_job", "other_revision"):
+            api = self.throttled(cooldown_minutes=15 if state == "index_gone_before_deadline" else 0)
+            job = api.jobs_result["jobs"][0]
+            idx = next(s for s in job["steps"] if s["name"] == HOLD_INDEX_STEP)
+            idx["conclusion"] = "skipped" if state == "extra" else "success"
+            if state == "failed":
+                idx["conclusion"] = "failure"
+            if state == "rerun_job":
+                job["run_attempt"] = 2
+            if state == "other_revision":
+                job["head_sha"] = "b" * 40
+            if state not in {"index_gone_after_deadline", "index_gone_before_deadline"}:
+                item = dict(api.proof["artifacts"][0], id=20, name="vrchcab-inventory-provider-hold-v1",
+                            expired=(state == "expired_index"))
+                api.proof["artifacts"].append(item)
+                api.proof["total_count"] = 2
+            with self.subTest(state=state):
+                eligible = state in {"complete", "index_gone_after_deadline", "expired_index"}
+                if state == "extra":
+                    with self.assertRaises(RecoveryUnavailable):
+                        self.attempt(api)
+                else:
+                    status = self.attempt(api)["status"]
+                    if state == "index_gone_before_deadline":
+                        self.assertEqual(status, "inventory_rate_limit_cooldown")
+                    else:
+                        self.assertEqual(status, "one_fresh_automatic_run_requested"
+                                         if eligible else "latest_job_not_safe_for_recovery")
+                self.assertEqual(api.posts, int(eligible))
+
+    def test_rate_limit_outage_probes_back_off_and_remain_recoverable(self):
+        for count, cooldown in ((2, 90), (3, 180), (4, 360), (6, 360)):
+            for age in (cooldown - 1, cooldown):
+                api = self.throttled(minutes=age)
+                for offset in range(1, count):
+                    old = (NOW - timedelta(minutes=age+offset)).isoformat()
+                    api.runs.append(dict(copy.deepcopy(api.source), id=200-offset,
+                                         created_at=old, updated_at=old))
+                with self.subTest(count=count, age=age):
+                    status = self.attempt(api)["status"]
+                    self.assertEqual(status, "one_fresh_automatic_run_requested"
+                                     if age == cooldown else "inventory_rate_limit_cooldown")
+                    self.assertEqual(api.posts, int(age == cooldown))
+
+    def test_ambiguous_marker_missing_pause_post_effects_and_other_failure_stay_closed(self):
+        for kind in ("missing", "duplicate", "skipped", "funding_missing", "funding_paused",
+                     "shadow", "unknown_failure", "order", "queue_failure", "bot_success"):
+            api = self.throttled()
+            steps = api.jobs_result["jobs"][0]["steps"]
+            by_name = {s["name"]: s for s in steps}
+            if kind == "missing":
+                steps.remove(by_name[RATE_LIMIT_STEP])
+            elif kind == "duplicate":
+                steps.append(dict(by_name[RATE_LIMIT_STEP]))
+            elif kind == "skipped":
+                by_name[RATE_LIMIT_STEP]["conclusion"] = "skipped"
+            elif kind == "funding_missing":
+                steps.remove(by_name[FUNDING_PAUSED_STEP])
+            elif kind == "funding_paused":
+                by_name[FUNDING_PAUSED_STEP]["conclusion"] = "success"
+            elif kind == "shadow":
+                by_name["Save encrypted comparison input after verified publication"]["conclusion"] = "success"
+            elif kind == "unknown_failure":
+                steps.append({"name": "Other", "number": 20, "conclusion": "failure", "status": "completed"})
+            elif kind == "order":
+                by_name[RATE_LIMIT_STEP]["number"] = 2
+            elif kind == "queue_failure":
+                by_name["Queue next automatic pass"]["conclusion"] = "failure"
+            elif kind == "bot_success":
+                by_name["Run bot"]["conclusion"] = "success"
+            with self.subTest(kind=kind):
+                self.assertEqual(self.attempt(api)["status"], "latest_job_not_safe_for_recovery")
+                self.assertNotIn(("artifacts", 200), api.gets)
+                self.assertEqual(api.posts, 0)
+
+    def test_foreign_partial_or_ambiguous_deadline_never_authorizes_a_new_pass(self):
+        for kind in ("origin", "sha", "branch", "repo", "attempt", "epoch", "early",
+                     "expired", "empty", "duplicate", "partial", "invalid_size"):
+            api = self.throttled()
+            item = api.proof["artifacts"][0]
+            if kind in ("origin", "sha", "branch", "repo"):
+                key, value = {"origin": ("id", 199), "sha": ("head_sha", "c"*40),
+                              "branch": ("head_branch", "other"),
+                              "repo": ("head_repository_id", 4321)}[kind]
+                item["workflow_run"][key] = value
+            elif kind == "attempt":
+                item["name"] = item["name"].replace("-200-1-", "-200-2-")
+            elif kind == "epoch":
+                item["name"] += "0"
+            elif kind == "early":
+                item["name"] = "vrchcab-inventory-cooldown-v1-200-1-1000000000"
+            elif kind == "expired":
+                item["expired"] = True
+            elif kind == "empty":
+                api.proof = {"artifacts": [], "total_count": 0}
+            elif kind == "duplicate":
+                api.proof["artifacts"].append(dict(item))
+                api.proof["total_count"] = 2
+            elif kind == "partial":
+                api.proof["total_count"] = 2
+            elif kind == "invalid_size":
+                item["size_in_bytes"] = 0
+            with self.subTest(kind=kind), self.assertRaises(RecoveryUnavailable):
+                self.attempt(api)
+            self.assertEqual(api.posts, 0)
+
+    def test_older_provider_hold_blocks_stale_or_immediate_recovery_after_newer_run(self):
+        for conclusion in ("success", "failure", "startup_failure", "throttled", "immediate"):
+            api = (self.throttled() if conclusion == "throttled"
+                   else FakeGitHub() if conclusion == "immediate" else StaleGitHub(conclusion))
+            if conclusion == "startup_failure":
+                api.jobs_result = {"total_count": 0, "jobs": []}
+            api.active_hold = int(NOW.timestamp()) + 7200
+            with self.subTest(conclusion=conclusion):
+                result = (recover(environment(), event=event(), api=api, now=NOW)
+                          if conclusion == "immediate" else self.attempt(api))
+                self.assertEqual(result["status"], "provider_retry_after_active")
+                self.assertEqual(api.gets[-1], ("provider_hold", 123))
+                self.assertEqual(api.posts, 0)
 
     def test_scheduled_monitor_wakeup_not_manual_or_production(self):
         for path in WAKE_PATHS:

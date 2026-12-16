@@ -46,7 +46,9 @@ jobs:
         with:
           python-version: "3.11"
       - name: Offline startup recovery regressions
-        run: python -B -m unittest discover -s tests -p test_recover_automatic_startup.py
+        run: |
+          python -B -m unittest discover -s tests -p test_recover_automatic_startup.py
+          python -B -m unittest discover -s tests -p test_inventory_provider_holds.py
       - name: Request one fresh automatic pass
         run: python -B tools/recover_automatic_startup.py
         env:
@@ -83,7 +85,9 @@ jobs:
         with:
           python-version: "3.11"
       - name: Offline recovery regressions
-        run: python -B -m unittest discover -s tests -p test_recover_automatic_startup.py
+        run: |
+          python -B -m unittest discover -s tests -p test_recover_automatic_startup.py
+          python -B -m unittest discover -s tests -p test_inventory_provider_holds.py
       - name: Check stalled production and request at most one fresh pass
         run: python -B tools/recover_automatic_startup.py --stale
         env:

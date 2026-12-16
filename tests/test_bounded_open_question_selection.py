@@ -1,6 +1,8 @@
 """Strictly offline, zero-secret tests of the Vrchcab paginated selector."""
 import json
 from datetime import datetime, timedelta, timezone
+from email.message import Message
+from email.utils import format_datetime
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -9,7 +11,7 @@ import urllib.parse
 from unittest.mock import AsyncMock, Mock, patch
 
 from bounded_open_question_selection import (
-    API_BASE, BoundedPostReader, IncompleteQuestionScan, PAGE_SIZE,
+    API_BASE, BoundedPostReader, IncompleteQuestionScan, InventoryRateLimited, PAGE_SIZE,
     MAX_PAGES_PER_TOURNAMENT, deduplicate_tournaments, scan_open_tournament,
 )
 
@@ -470,6 +472,38 @@ class ReadTransportTests(unittest.TestCase):
         with self.assertRaisesRegex(IncompleteQuestionScan, "no retry"):
             reader(33121, 0)
         self.assertEqual(len(calls), 1)
+
+    def test_only_authenticated_get_429_with_unambiguous_retry_after_carries_deadline(self):
+        now = int(NOW.timestamp())
+        future = format_datetime(NOW + timedelta(hours=5), usegmt=True)
+        past = format_datetime(NOW - timedelta(hours=5), usegmt=True)
+        for status, values, expected in (
+                (429, [], (now + 1, None)), (429, ["0"], (now + 1, None)),
+                (429, ["3600"], (now + 3601, 2)), (429, ["86400"], (now + 86401, 2)),
+                (429, [future], (now + 18000, 2)), (429, [past], (now + 1, None)),
+                (429, [str(89 * 86400)], (now + 89 * 86400 + 1, 90)),
+                (429, [str(89 * 86400 + 1)], None),
+                (429, ["1", "2"], None), (429, [future, future], None),
+                (429, ["12, 24"], None), (429, [future + ", 60"], None),
+                (429, ["1\nfoo=0"], None), (429, [""], None),
+                (429, ["-1"], None), (429, [str(90 * 86400)], None),
+                (403, ["1"], None), (503, ["1"], None)):
+            with self.subTest(status=status, values=values):
+                headers = Message()
+                for value in values:
+                    headers["Retry-After"] = value
+                opener = Mock()
+                opener.open.side_effect = urllib.error.HTTPError(API_BASE, status, "", headers, None)
+                reader = BoundedPostReader(self.client, opener=opener)
+                with patch("time.time", return_value=now + 0.4), self.assertRaises(IncompleteQuestionScan) as caught:
+                    reader(33121, 100)
+                if expected is None:
+                    self.assertNotIsInstance(caught.exception, InventoryRateLimited)
+                else:
+                    self.assertIsInstance(caught.exception, InventoryRateLimited)
+                    self.assertEqual((caught.exception.retry_epoch, caught.exception.hold_days), expected)
+                opener.open.assert_called_once()
+                self.assertEqual(opener.open.call_args.args[0].get_method(), "GET")
 
     def test_redirect_and_unexpected_host_rejected(self):
         wrong = SimpleNamespace(base_url="https://other.example/api",
