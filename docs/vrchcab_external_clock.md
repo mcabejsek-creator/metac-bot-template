@@ -1,0 +1,34 @@
+# Fallback for missed GitHub schedules
+
+The normal quarter-hour schedule and the immediate successor after verified
+publication remain in place. A separate hourly ChatGPT task checks for a
+quiet production workflow. It can change one public UTC timestamp in
+`vrchcab-clock.txt` on the dedicated `vrchcab-clock` branch. The marker has
+no execution parameters. Only that branch contains the marker. It is never
+merged into the source or publication state.
+
+The clock job runs on an owner push and has no API permissions. It never
+checks out code or reads the file. On completion, the recovery workflow on
+`main` verifies the event metadata, checks out only its own trusted revision
+and rechecks the production workflow independently of the clock. It takes
+no inputs from the branch, its artifacts or its commit message.
+
+After at least 45 minutes without production activity, the existing checks
+may request **one fresh main pass**. Active work, ambiguous history, a
+funding pause or a failed model/publication step prevent recovery. A clock
+tick never retries an old job or clears a reservation. The main workflow
+retains its publication lock, journal checks and spending limits. A native
+run can race a dispatch after the last read. A second inventory pass may
+then be queued, subject to the same lock and checks.
+
+Check the sequence in Actions by looking for `Vrchcab external clock`, then
+`Recover automatic forecast startup` on main and the `STARTUP_RECOVERY`
+result. A recent production run should give `automatic_run_recent`. Only
+`one_fresh_automatic_run_requested` indicates an acknowledged dispatch.
+Verify the fresh production run separately.
+
+The fallback covers schedule delays. It still requires a functioning ChatGPT
+task and GitHub connection, push event delivery, Actions runners and API.
+To stop just the external clock, pause the ChatGPT task or disable
+`vrchcab_clock.yaml`. To stop automatic production, disable
+`run_bot_automatic.yaml`. Never rerun an uncertain publication.

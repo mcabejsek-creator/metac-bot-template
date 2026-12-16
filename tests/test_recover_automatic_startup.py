@@ -7,6 +7,7 @@ import unittest
 import urllib.error
 
 from tools.recover_automatic_startup import (
+    CLOCK_BRANCH, CLOCK_PATH,
     FUNDING_PAUSED_STEP, LEGACY_FUNDING_PAUSED_STEP, GitHub, RECOVERY_PATH, REPOSITORY, ROOT, RecoveryUnavailable,
     WORKFLOW, WORKFLOW_PATH, _NoRedirect, recover, recover_stale, ACTIVE, WAKE_PATHS, STALE_AFTER,
 )
@@ -260,6 +261,62 @@ class StaleRecoveryTests(unittest.TestCase):
         api = StaleGitHub("success")
         self.assertEqual(self.attempt(api)["status"], "one_fresh_automatic_run_requested")
         self.assertEqual(api.posts, 1)
+
+    def clock_event(self):
+        payload = event()
+        payload["workflow_run"].update(
+            id=700, event="push", path=CLOCK_PATH, head_branch=CLOCK_BRANCH,
+            actor={"login": "mcabejsek-creator"}, conclusion="success",
+            head_sha="b" * 40, artifacts_url="https://example.invalid/never-fetch")
+        return payload
+
+    def test_external_clock_only_wakes_main_and_uses_verified_production_id(self):
+        api = StaleGitHub("success")
+        result = self.attempt(api, env=environment(), payload=self.clock_event())
+        self.assertEqual(result, {"status": "one_fresh_automatic_run_requested",
+            "source_run_id": 200, "workflow": WORKFLOW, "ref": "main"})
+        self.assertEqual(api.posts, 1)
+        self.assertEqual(len(api.gets), 11)
+        self.assertNotIn(700, [key for _, key in api.gets])
+
+    def test_crossed_monitor_and_clock_events_fail_before_gets(self):
+        for values in ({"head_branch": "main"}, {"event": "schedule"},
+                       {"head_repository": {"full_name": "someone/fork"}},
+                       {"repository": {"full_name": "someone/other"}},
+                       {"path": WORKFLOW_PATH}, {"path": sorted(WAKE_PATHS)[0]},
+                       {"conclusion": "failure"}, {"conclusion": "skipped"},
+                       {"run_attempt": 2}, {"actor": {"login": "someone"}}, {"actor": None}):
+            payload, api = self.clock_event(), StaleGitHub("success")
+            payload["workflow_run"].update(values)
+            with self.subTest(values=values), self.assertRaises(RecoveryUnavailable):
+                self.attempt(api, env=environment(), payload=payload)
+            self.assertEqual((api.gets, api.posts), ([], 0))
+        env, api = environment(), StaleGitHub("success")
+        env["GITHUB_REF"] = "refs/heads/" + CLOCK_BRANCH
+        with self.assertRaises(RecoveryUnavailable):
+            self.attempt(api, env=env, payload=self.clock_event())
+        self.assertEqual((api.gets, api.posts), ([], 0))
+
+    def test_clock_cannot_bypass_pause_failed_bot_active_or_recent_run(self):
+        for case in ("paused", "failed_bot", "active", "recent", "newer"):
+            api = StaleGitHub("failure" if case == "failed_bot" else "success")
+            steps = api.jobs_result["jobs"][0]["steps"]
+            if case == "paused":
+                steps.insert(2, {"name": FUNDING_PAUSED_STEP, "number": 8,
+                                 "status": "completed", "conclusion": "success"})
+            elif case == "failed_bot":
+                steps[1]["conclusion"] = "failure"
+                steps[-1]["conclusion"] = "success"
+            elif case == "active":
+                api.active["queued"] = {"total_count": 1, "workflow_runs": [{}]}
+            elif case == "recent":
+                api.runs[0]["updated_at"] = (NOW - STALE_AFTER + timedelta(seconds=1)).isoformat()
+            else:
+                api.final_runs = [dict(api.source, id=201, updated_at=NOW.isoformat())]
+            with self.subTest(case=case):
+                result = self.attempt(api, env=environment(), payload=self.clock_event())
+                self.assertNotEqual(result["status"], "one_fresh_automatic_run_requested")
+                self.assertEqual(api.posts, 0)
 
     def test_funding_paused_process_never_recovers_even_if_queue_were_successful(self):
         for marker_name in ("Forecast funding paused", "Sponsored funding paused"):

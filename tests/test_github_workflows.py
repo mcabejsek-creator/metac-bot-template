@@ -199,6 +199,32 @@ class ActionsConfigurationTests(OfflineTestCase):
                      ".github/workflows/recover_automatic_startup.yaml", "tests/test_github_workflows.py"):
             self.assertIn(path, self.workflows["offline_bounded_pagination.yaml"]["on"]["pull_request"]["paths"])
 
+    def test_external_clock_is_unprivileged_and_only_main_checks_staleness(self):
+        from tools.recover_automatic_startup import CLOCK_BRANCH, CLOCK_PATH
+        source = self.workflows["vrchcab_clock.yaml"]
+        self.assertEqual(source["on"], {"push": {"branches": [CLOCK_BRANCH],
+                                                 "paths": ["vrchcab-clock.txt"]}})
+        self.assertEqual(source["permissions"], {})
+        self.assertEqual(set(source["jobs"]), {"signal"})
+        job = source["jobs"]["signal"]
+        self.assertNotIn("permissions", job)
+        self.assertIn("github.actor == 'mcabejsek-creator'", job["if"])
+        self.assertIn("github.run_attempt == 1", job["if"])
+        self.assertNotIn("secrets.", str(source))
+        self.assertEqual(job["steps"], [{"run": "echo 'External clock received. Only main may evaluate a recovery.'"}])
+        recovery = self.workflows["recover_automatic_startup.yaml"]
+        wake = recovery["on"]["workflow_run"]
+        self.assertIn(source["name"], wake["workflows"])
+        self.assertEqual(wake["branches"], ["main", CLOCK_BRANCH])
+        checks = recovery["jobs"]["recover_stalled"]
+        for gate in ("github.ref == 'refs/heads/main'", "event == 'push'", "head_repository.full_name",
+                     "head_branch == '" + CLOCK_BRANCH + "'", "path == '" + CLOCK_PATH + "'",
+                     "actor.login == 'mcabejsek-creator'", "conclusion == 'success'"):
+            self.assertIn(gate, checks["if"])
+        self.assertEqual(checks["steps"][0]["with"]["ref"], "${{ github.sha }}")
+        self.assertNotIn("head_sha", str(checks["steps"]))
+        self.assertIn(CLOCK_PATH, self.workflows["offline_bounded_pagination.yaml"]["on"]["pull_request"]["paths"])
+
     def test_source_checkout_does_not_persist_state_write_credentials(self):
         for name in (*self.publishers, "initialize_publication_state.yaml"):
             steps = next(iter(self.workflows[name]["jobs"].values()))["steps"]
