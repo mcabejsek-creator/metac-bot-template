@@ -68,12 +68,23 @@ def prepare_openai_bridge(bridge):
 This never creates or resets the publication journal. A registered missing
 sidecar remains a hard error. Initialization is idempotent for intact state.
 """
-    from openai_bridge_budget import ENDS_AT, OpenAIBridgeExpired
+    from decimal import Decimal
+    from fixed_search_research import PHASES
+    from openai_bridge_budget import (
+        ENDS_AT, MIN_PRIMARY_REQUEST_RESERVE_USD,
+        OpenAIBridgeBudgetExhausted, OpenAIBridgeExpired,
+    )
 
     if datetime.now(timezone.utc) >= ENDS_AT:
         raise OpenAIBridgeExpired("OpenAI credit bridge authorization expired")
     bridge.budget.storage.initialize_once()
-    return bridge.budget.preflight()
+    status = bridge.budget.preflight()
+    # Each phase needs both planning and synthesis. Avoid paying for another
+    # plan when even the minimal four calls cannot fit the remaining allowance.
+    # This is only an early stop. Every POST still needs its own full reservation.
+    if Decimal(status["remaining_usd"]) < len(PHASES) * 2 * MIN_PRIMARY_REQUEST_RESERVE_USD:
+        raise OpenAIBridgeBudgetExhausted("Insufficient allowance to start both research phases")
+    return status
 
 
 def record_openai_bridge_pause(error, *, environ=None):

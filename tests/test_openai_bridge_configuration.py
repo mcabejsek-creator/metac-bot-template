@@ -13,7 +13,7 @@ from automatic_one_selection import select_one_automatic_candidate
 from openai_bridge_configuration import (
     APPROVAL, BRIDGE_SOURCE, MODEL_ID, MODEL_VERSION,
     OpenAIBridgeConfigurationError, configure_automatic_bridge,
-    record_openai_bridge_pause,
+    prepare_openai_bridge, record_openai_bridge_pause,
 )
 from openai_bridge_budget import (
     OpenAIBridgeBudgetExhausted, OpenAIBridgeExpired,
@@ -111,6 +111,20 @@ class OpenAIBridgeConfigurationTests(OfflineTestCase):
              patch.object(app, "verify_sponsored_openrouter_credit", side_effect=AssertionError("No credit GET")):
             self.assertEqual(await app.forecast_for_mode(bot, "tournament", automatic_one=True), [])
         self.assertEqual(calls, [33121, app.MetaculusClient.CURRENT_MINIBENCH_ID])
+
+    def test_partial_research_allowance_stops_before_another_paid_plan(self):
+        from datetime import datetime, timezone
+        bridge = Mock()
+        with patch("openai_bridge_configuration.datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 16, tzinfo=timezone.utc)
+            for remaining in ("0.15356605", "0.27033599"):
+                bridge.budget.preflight.return_value = {"remaining_usd": remaining}
+                with self.subTest(remaining=remaining), self.assertRaises(OpenAIBridgeBudgetExhausted):
+                    prepare_openai_bridge(bridge)
+            bridge.budget.preflight.return_value = {"remaining_usd": "0.270336"}
+            self.assertEqual(prepare_openai_bridge(bridge)["remaining_usd"], "0.270336")
+        bridge.budget.reserve.assert_not_called()
+        bridge.request.assert_not_called()
 
     async def test_incomplete_second_inventory_cannot_initialize_bridge(self):
         bot = self.bot()
