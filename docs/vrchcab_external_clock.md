@@ -21,6 +21,18 @@ retains its publication lock, journal checks and spending limits. A native
 run can race a dispatch after the last read. A second inventory pass may
 then be queued, subject to the same lock and checks.
 
+The hourly clock also recognizes a first-attempt failure when Metaculus
+rate-limits the initial inventory read. It checks the completed steps of
+the production job. `Run bot` must have failed,
+`Initial Metaculus inventory rate limited` must have succeeded, and
+`Queue next automatic pass` must have completed its no-op successfully.
+Both steps that handle an encrypted comparison input must have been skipped.
+The offline checks and funding gate still apply. Error text alone cannot
+qualify an older run. This signal wakes the same main-branch recovery, which
+checks the run's cooldown receipt and recent history before requesting a
+fresh inventory pass. An outstanding Metaculus `Retry-After` also applies
+when a newer production run has replaced the one that received it.
+
 Check the sequence in Actions by looking for `Vrchcab external clock`, then
 `Recover automatic forecast startup` on main and the `STARTUP_RECOVERY`
 result. A recent production run should give `automatic_run_recent`. Only

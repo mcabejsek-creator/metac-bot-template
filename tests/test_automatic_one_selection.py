@@ -19,6 +19,7 @@ from automatic_one_selection import (
     MINIMUM_REMAINING, UnsafeAutomaticInventory,
     select_one_automatic_candidate,
 )
+from bounded_open_question_selection import IncompleteQuestionScan, InventoryRateLimited
 from sponsored_credit_guard import SponsoredReserveReached, verify_sponsored_openrouter_credit
 
 
@@ -39,6 +40,45 @@ def atomic(kind="binary", *, post_id=93001, qid=73001, hours_left=5, prior=False
 
 
 class AutomaticOneSelectionTests(OfflineTestCase):
+    async def test_only_initial_automatic_inventory_429_writes_cooldown_without_forecast_work(self):
+        bot = self.bot(publish_reports_to_metaculus=True)
+        candidate = atomic()
+        deadline = 1797490200
+        rate = InventoryRateLimited(deadline)
+        future_hold = InventoryRateLimited(deadline, hold_days=2)
+        for label, automatic, scans, later, marked in (
+                ("first scan", True, [rate], None, True),
+                ("explicit future hold", True, [future_hold], None, True),
+                ("second scan after candidate", True, [[candidate], rate], None, True),
+                ("lookalike error", True, [IncompleteQuestionScan("Rate limited; no retry")], None, False),
+                ("manual scan", False, [rate], None, False),
+                ("after scans", True, [[candidate], []], rate, False)):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as folder:
+                marker = Path(folder) / "vrchcab-inventory-cooldown.txt"
+                output = Path(folder) / "output"
+                with patch.dict("os.environ", {"GITHUB_ACTIONS": "true", "RUNNER_TEMP": folder,
+                                               "GITHUB_OUTPUT": str(output)}), \
+                        patch.object(app, "BoundedPostReader", return_value=object()), \
+                        patch.object(app, "scan_open_tournament", side_effect=scans) as scan, \
+                        patch.object(app, "deduplicate_tournaments", side_effect=later), \
+                        patch.object(app, "select_one_automatic_candidate") as select, \
+                        patch("automatic_comment_recovery.recover_one_comment") as comment, \
+                        patch.object(app, "verify_sponsored_openrouter_credit") as credit, \
+                        patch.object(bot, "forecast_questions") as forecast:
+                    with self.assertRaises(IncompleteQuestionScan):
+                        await app.forecast_for_mode(bot, "tournament", automatic_one=automatic)
+                self.assertEqual(scan.call_count, len(scans))
+                for unused in (select, comment, credit, forecast):
+                    unused.assert_not_called()
+                self.assertEqual(marker.exists(), marked)
+                self.assertEqual(output.exists(), marked)
+                if marked:
+                    self.assertEqual(marker.read_text(), f"{deadline}\n")
+                    expected = f"inventory_retry_epoch={deadline}\n"
+                    if scans[-1] is future_hold:
+                        expected += "inventory_hold_days=2\n"
+                    self.assertEqual(output.read_text(), expected)
+
     def funding_candidate_scan(self, candidate, opener):
         scans = self.start_patch(patch.object(app, "scan_open_tournament", side_effect=(
             lambda client, tournament, **kwargs: [candidate] if tournament == 33121 else []

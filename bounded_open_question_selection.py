@@ -5,7 +5,11 @@ question parser, preserving group-question semantics and forecast history.
 Nothing in this module runs automatically when imported.
 """
 from datetime import datetime, timezone
+from email.utils import format_datetime, parsedate_to_datetime
 import json
+import math
+import os
+from pathlib import Path
 import time
 import urllib.error
 import urllib.parse
@@ -23,6 +27,64 @@ SUPPORTED_TOURNAMENTS = (33121, "minibench")
 
 class IncompleteQuestionScan(RuntimeError):
     """A partial inventory must never be handed to the publisher."""
+
+
+class InventoryRateLimited(IncompleteQuestionScan):
+    """The authenticated inventory GET returned 429 with a known cooldown."""
+
+    def __init__(self, retry_epoch, hold_days=None):
+        if type(retry_epoch) is not int or retry_epoch <= 0:
+            raise ValueError("Invalid inventory cooldown timestamp")
+        if hold_days is not None and (type(hold_days) is not int or not 1 <= hold_days <= 90):
+            raise ValueError("Invalid provider hold retention")
+        super().__init__("Rate limited; no retry")
+        self.retry_epoch = retry_epoch
+        self.hold_days = hold_days
+
+    def record_initial_scan(self):
+        if os.environ.get("GITHUB_ACTIONS") != "true":
+            return
+        marker = Path(os.environ["RUNNER_TEMP"]) / "vrchcab-inventory-cooldown.txt"
+        marker.write_text(f"{self.retry_epoch}\n", encoding="ascii")
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.write(f"inventory_retry_epoch={self.retry_epoch}\n")
+            if self.hold_days is not None:
+                output.write(f"inventory_hold_days={self.hold_days}\n")
+
+
+def _inventory_rate_limit(headers):
+    """Accept an absent header, one delta in seconds or one canonical HTTP date."""
+    invalid = IncompleteQuestionScan("Rate limited; unverified Retry-After; no retry")
+    if headers is None:
+        raise invalid
+    values = [value for key, value in headers.items() if key.lower() == "retry-after"]
+    observed = time.time()
+    now = math.ceil(observed)
+    if not values:
+        return InventoryRateLimited(now)
+    if len(values) != 1 or not isinstance(values[0], str):
+        raise invalid
+    value = values[0].strip(" \t")
+    if value.isascii() and value.isdecimal() and len(value) <= 10:
+        delay = int(value)
+        epoch = now + delay
+        future_hold = delay > 0
+    else:
+        try:
+            date = parsedate_to_datetime(value)
+            if format_datetime(date, usegmt=True) != value:
+                raise ValueError()
+            absolute = int(date.timestamp())
+            epoch = max(now, absolute)
+            future_hold = absolute > observed
+        except (ValueError, TypeError, OverflowError, OSError):
+            raise invalid from None
+    # GitHub measures retention from the run start. The extra day covers the
+    # producing job (at most one hour) and the upward rounding of the deadline.
+    hold_days = 1 + max(1, math.ceil((epoch - now) / 86400)) if future_hold else None
+    if hold_days is not None and hold_days > 90:
+        raise invalid
+    return InventoryRateLimited(epoch, hold_days)
 
 
 class _RejectRedirects(urllib.request.HTTPRedirectHandler):
@@ -76,9 +138,9 @@ class BoundedPostReader:
                     raise IncompleteQuestionScan("Response too large")
                 data = json.loads(body)
         except urllib.error.HTTPError as exc:
-            raise IncompleteQuestionScan(
-                "Rate limited; no retry" if exc.code == 429 else "Metaculus GET failed"
-            ) from None
+            if exc.code == 429:
+                raise _inventory_rate_limit(exc.headers) from None
+            raise IncompleteQuestionScan("Metaculus GET failed") from None
         except (urllib.error.URLError, OSError, ValueError, UnicodeError) as exc:
             raise IncompleteQuestionScan("Metaculus GET/JSON failed") from None
         if not isinstance(data, dict) or "next" not in data:
