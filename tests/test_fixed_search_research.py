@@ -14,7 +14,8 @@ from unittest.mock import patch
 from fixed_search_research import (
     FixedSearchClient, GitHubSearchStorage, MARKER, RESOURCE, PHASES,
     ResearchAttemptUncertain, SearchResearchError, WeeklyBudgetExhausted,
-    SEARCH_PRICE_USD, _parse_planned_queries, _sources, call_search_once, fixed_search_research,
+    SEARCH_PRICE_USD, _parse_planned_queries, _sources, _synthesis_prompt, _prompt_bytes,
+    call_search_once, fixed_search_research,
 )
 
 
@@ -264,7 +265,81 @@ class StorageTests(unittest.TestCase):
             self.storage.load_evidence("10:initial", "0" * 64)
 
 
+class EvidenceSizingTests(unittest.TestCase):
+    def setUp(self):
+        self.prefix = "Criteria: 42 °C.\nEarlier report: Čína.\n\n"
+        self.rows = [{"phase": phase, "evidence": {"queries": ["query"], "id": phase,
+                      "sources": [dict(RESPONSE["results"][0], snippet=phase + str(i) + '月"\\\n' * 600)
+                                  for i in range(10)]}} for phase in PHASES]
+
+    def test_exact_limit_and_unbounded_route_preserve_the_original_text(self):
+        expected = self.prefix + json.dumps({"searches": self.rows}, ensure_ascii=False)
+        size = len(json.dumps(expected, ensure_ascii=False).encode()) - 2
+        self.assertGreater(size, len(expected.encode()))
+        for limit in (None, size, size + 1):
+            self.assertEqual(_synthesis_prompt(self.prefix, self.rows, limit), expected)
+
+    def test_fitting_preserves_complete_records_from_both_phases_and_cache(self):
+        original = copy.deepcopy(self.rows)
+        fitted = _synthesis_prompt(self.prefix, self.rows, 99_800)
+        self.assertTrue(fitted.startswith(self.prefix))
+        self.assertIn("Some sources may be omitted", fitted)
+        self.assertLessEqual(_prompt_bytes(fitted), 99_800)
+        selected = json.loads(fitted.split("\n\n")[-1])["searches"]
+        self.assertEqual([x["phase"] for x in selected], list(PHASES))
+        for group, source in zip(selected, self.rows):
+            kept = group["evidence"]["sources"]
+            self.assertTrue(0 < len(kept) < 10)
+            self.assertEqual(kept, source["evidence"]["sources"][:len(kept)])
+        self.assertEqual(self.rows, original)
+        self.assertEqual(_synthesis_prompt(self.prefix, self.rows, 99_800), fitted)
+
+    def test_skips_oversize_first_source_and_reserves_room_for_the_other_phase(self):
+        for part in self.rows:
+            part["evidence"]["sources"] = [dict(RESPONSE["results"][0], snippet="x"*900),
+                                           RESPONSE["results"][0]]
+        result = _synthesis_prompt(self.prefix, self.rows, 1200)
+        for phase in json.loads(result.split("\n\n")[-1])["searches"]:
+            self.assertEqual(phase["evidence"]["sources"], RESPONSE["results"])
+
+    def test_mandatory_context_and_only_source_never_get_clipped(self):
+        with self.assertRaises(SearchResearchError):
+            _synthesis_prompt(self.prefix, self.rows, 4000)
+        with self.assertRaises(SearchResearchError):
+            _synthesis_prompt("不可剪" * 20000, self.rows, 99_800)
+
+
 class HelperTests(unittest.IsolatedAsyncioTestCase):
+    async def test_large_two_phase_research_uses_same_number_of_calls(self):
+        storage, calls, prompts = MemoryStorage(), [], []
+        results = [dict(RESPONSE["results"][0], snippet=str(i) + "Č" * 3600) for i in range(10)]
+        client = FixedSearchClient(storage, "fake-key", clock=lambda: NOW,
+            transport=lambda q, k: calls.append(q) or {"id": "test", "results": results})
+        answers = iter(['["initial"]', 'Complete draft.', '["verify"]', 'Corrected report.'])
+
+        class Model:
+            max_serialized_prompt_bytes = 99_800
+            async def invoke(self, prompt):
+                prompts.append(prompt)
+                return next(answers)
+
+        class Bot:
+            _fixed_search_client = client
+            def get_llm(self, purpose): return Model()
+            async def _run_blocking(self, fn, *args, _timeout=None): return fn(*args)
+
+        result = await fixed_search_research(Bot(), types.SimpleNamespace(id_of_post=10), "Criteria.")
+        self.assertEqual(result, "Corrected report.")
+        self.assertEqual(calls, [["initial"], ["verify"]])
+        self.assertEqual(len(prompts), 4)
+        self.assertTrue(all(_prompt_bytes(p) <= Model.max_serialized_prompt_bytes for p in prompts))
+        self.assertNotIn("Some sources may be omitted", prompts[1])
+        self.assertIn("Some sources may be omitted", prompts[3])
+        self.assertIn("Complete draft.", prompts[3])
+        for phase in PHASES:
+            self.assertEqual(storage.evidence["10:" + phase]["sources"], results)
+        self.assertEqual(client.remaining_usd(), Decimal("4.990"))
+
     async def test_earlier_announcement_and_distinct_variant_reach_check_with_same_budget(self):
         storage, calls, prompts = MemoryStorage(), [], []
         announcement = {"title": "Official mission calendar", "url": "https://example.org/calendar",
