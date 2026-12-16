@@ -80,12 +80,13 @@ class DailyReviewTests(unittest.TestCase):
     def test_foreign_revision_or_workflow_cannot_supply_a_receipt(self):
         reader = ReviewReader("synthetic")
         page = {"total_count": 1, "artifacts": [self.artifact]}
-        for change in ({"workflow_id": 77}, {"path": WORKFLOW_PATH}, {"head_branch": "feature"},
+        for change in ({"workflow_id": 77, "path": WORKFLOW_PATH},
                        {"head_repository": {"full_name": "other/repo"}}, {"event": "pull_request"}):
             with self.subTest(change=change), patch.object(reader, "_request", side_effect=[page, dict(self.run, **change)]):
                 self.assertFalse(reader.has_marker(self.name))
-        with patch.object(reader, "_request", side_effect=[page, dict(self.run, head_sha="b" * 40)]):
-            with self.assertRaises(RecoveryUnavailable):
+        for change in ({"head_sha": "b" * 40}, {"workflow_id": 77}, {"path": WORKFLOW_PATH},
+                       {"head_branch": "feature"}):
+            with self.subTest(change=change), patch.object(reader, "_request", side_effect=[page, dict(self.run, **change)]), self.assertRaises(RecoveryUnavailable):
                 reader.has_marker(self.name)
 
     def test_incomplete_or_malformed_receipt_lookup_blocks_scoring(self):
@@ -96,3 +97,20 @@ class DailyReviewTests(unittest.TestCase):
             with self.subTest(page=page), patch.object(reader, "_request", return_value=page):
                 with self.assertRaises(RecoveryUnavailable):
                     reader.has_marker(self.name)
+
+    def test_existing_attempt_with_incomplete_provenance_never_becomes_permission_to_score(self):
+        reader = ReviewReader("synthetic")
+        name = ATTEMPT + DAY
+        item = dict(self.artifact, name=name)
+        attempt = {"total_count": 1, "artifacts": [item]}
+        no_score = {"total_count": 0, "artifacts": []}
+        for key in ("workflow_id", "path", "head_repository", "repository", "event", "head_branch", "run_attempt"):
+            broken = dict(self.run)
+            del broken[key]
+            with self.subTest(key=key), patch.object(reader, "_request", side_effect=[no_score, attempt, broken]):
+                with self.assertRaises(RecoveryUnavailable):
+                    plan(self.env, event=self.wake, reader=reader, now=NOW)
+        item["workflow_run"] = {"id": 12, "head_sha": SHA}
+        with patch.object(reader, "_request", side_effect=[no_score, attempt]):
+            with self.assertRaises(RecoveryUnavailable):
+                plan(self.env, event=self.wake, reader=reader, now=NOW)

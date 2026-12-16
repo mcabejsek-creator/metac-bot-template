@@ -30,21 +30,33 @@ class ReviewReader(GitHubActions):
             origin = item.get("workflow_run")
             if not isinstance(origin, dict) or type(origin.get("id")) is not int or origin["id"] <= 0:
                 raise RecoveryUnavailable("Invalid daily marker origin")
-            if origin.get("head_branch") != "main" or item.get("expired") is True:
-                continue
-            if (item.get("expired") is not False or type(item.get("size_in_bytes")) is not int
+            if (not isinstance(origin.get("head_branch"), str) or not origin["head_branch"]
+                    or type(item.get("expired")) is not bool or type(item.get("size_in_bytes")) is not int
                     or item["size_in_bytes"] <= 0):
                 raise RecoveryUnavailable("Invalid daily marker metadata")
+            if origin["head_branch"] != "main" or item["expired"]:
+                continue
             run = self._request(f"/actions/runs/{origin['id']}/attempts/1")
             if (run.get("id") != origin["id"] or not isinstance(origin.get("head_sha"), str)
                     or not re.fullmatch(r"[a-f0-9]{40}", origin["head_sha"])
                     or run.get("head_sha") != origin["head_sha"]):
                 raise RecoveryUnavailable("Daily marker run identity differs")
-            if (run.get("workflow_id") == WORKFLOW_ID and run.get("path") == PATH
-                    and run.get("head_branch") == "main" and run.get("run_attempt") == 1
-                    and isinstance(run.get("repository"), dict) and run["repository"].get("full_name") == REPOSITORY
-                    and isinstance(run.get("head_repository"), dict) and run["head_repository"].get("full_name") == REPOSITORY
-                    and run.get("event") in {"schedule", "push", "workflow_dispatch", "workflow_run"}):
+            if (type(run.get("workflow_id")) is not int or run["workflow_id"] <= 0
+                    or type(run.get("run_attempt")) is not int or run["run_attempt"] <= 0
+                    or any(not isinstance(run.get(key), str) or not run[key]
+                           for key in ("path", "head_branch", "event"))
+                    or any(not isinstance(run.get(key), dict)
+                           or not isinstance(run[key].get("full_name"), str) or not run[key]["full_name"]
+                           for key in ("repository", "head_repository"))):
+                raise RecoveryUnavailable("Incomplete daily marker run provenance")
+            if (run["head_branch"] != origin["head_branch"]
+                    or (run["workflow_id"] == WORKFLOW_ID) != (run["path"] == PATH)):
+                raise RecoveryUnavailable("Conflicting daily marker run provenance")
+            if (run["workflow_id"] == WORKFLOW_ID and run["path"] == PATH
+                    and run["head_branch"] == "main" and run["run_attempt"] == 1
+                    and run["repository"]["full_name"] == REPOSITORY
+                    and run["head_repository"]["full_name"] == REPOSITORY
+                    and run["event"] in {"schedule", "push", "workflow_dispatch", "workflow_run"}):
                 return True
         return False
 
