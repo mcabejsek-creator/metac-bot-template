@@ -366,32 +366,32 @@ def _finished_job_kind(source, envelope):
     expected = {"Offline publication regressions": "success", "Run bot": "success",
                 "Queue next automatic pass": source["conclusion"]}
     markers = [step for step in steps if isinstance(step, dict) and step.get("name") == RATE_LIMIT_STEP]
+    indices = [step for step in steps if isinstance(step, dict) and step.get("name") == HOLD_INDEX_STEP]
     kind = "ordinary"
-    if markers:
-        if len(markers) != 1 or markers[0].get("status") != "completed":
+    if markers or indices:
+        if (len(markers) != 1 or len(indices) != 1 or len(paused) != 1
+                or paused[0].get("name") != FUNDING_PAUSED_STEP
+                or type(job.get("run_attempt")) is not int or job["run_attempt"] != 1
+                or job.get("head_sha") != source["head_sha"]):
             return None
         if markers[0].get("conclusion") == "success":
-            if (source["conclusion"] != "failure" or len(paused) != 1
-                    or paused[0].get("name") != FUNDING_PAUSED_STEP):
+            if source["conclusion"] != "failure" or indices[0].get("conclusion") not in {"success", "skipped"}:
                 return None
             if not all(isinstance(step, dict) and step.get("status") == "completed"
                        and (step.get("name") == "Run bot" or step.get("conclusion") in {"success", "skipped"})
                        for step in steps):
                 return None
-            index_steps = [step for step in steps if step.get("name") == HOLD_INDEX_STEP]
-            if (len(index_steps) != 1 or index_steps[0].get("conclusion") not in {"success", "skipped"}
-                    or type(job.get("run_attempt")) is not int or job["run_attempt"] != 1
-                    or job.get("head_sha") != source["head_sha"]):
-                return None
-            indexed = index_steps[0]["conclusion"] == "success"
             expected = {"Offline publication regressions": "success", "Run bot": "failure",
-                        HOLD_INDEX_STEP: index_steps[0]["conclusion"], RATE_LIMIT_STEP: "success", FUNDING_PAUSED_STEP: "skipped",
+                        HOLD_INDEX_STEP: indices[0]["conclusion"], RATE_LIMIT_STEP: "success",
+                        FUNDING_PAUSED_STEP: "skipped",
                         "Save encrypted comparison input after verified publication": "skipped",
                         "Request isolated comparison for encrypted input": "skipped",
                         "Queue next automatic pass": "success"}
-            kind = "indexed_inventory_rate_limited" if indexed else "inventory_rate_limited"
-        elif markers[0].get("conclusion") != "skipped":
-            return None
+            kind = "indexed_inventory_rate_limited" if indices[0]["conclusion"] == "success" else "inventory_rate_limited"
+        else:
+            expected = {"Offline publication regressions": "success", "Run bot": "success",
+                        HOLD_INDEX_STEP: "skipped", RATE_LIMIT_STEP: "skipped",
+                        FUNDING_PAUSED_STEP: "skipped", "Queue next automatic pass": source["conclusion"]}
     numbers = []
     for name, conclusion in expected.items():
         matching = [step for step in steps if isinstance(step, dict) and step.get("name") == name]

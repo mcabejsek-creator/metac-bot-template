@@ -562,6 +562,44 @@ class StaleRecoveryTests(unittest.TestCase):
                 self.assertEqual(result["status"], expected)
                 self.assertEqual(api.posts, int(expected == "one_fresh_automatic_run_requested"))
 
+    def test_ordinary_or_legacy_source_requires_consistent_absent_or_skipped_rate_limit_steps(self):
+        for conclusion in ("success", "failure"):
+            for state in ("both_skipped", "both_absent", "index_only", "marker_only", "index_success",
+                          "marker_failed", "index_unknown", "index_incomplete", "duplicate_index",
+                          "duplicate_marker", "wrong_order"):
+                api = self.throttled()
+                job = api.jobs_result["jobs"][0]
+                job["conclusion"] = api.source["conclusion"] = api.runs[0]["conclusion"] = conclusion
+                steps = job["steps"]
+                by_name = {s["name"]: s for s in steps}
+                by_name["Run bot"]["conclusion"] = "success"
+                by_name["Queue next automatic pass"]["conclusion"] = conclusion
+                index, marker = by_name[HOLD_INDEX_STEP], by_name[RATE_LIMIT_STEP]
+                marker["conclusion"] = "skipped"
+                if state in {"index_only", "both_absent"}:
+                    steps.remove(marker)
+                if state in {"marker_only", "both_absent"}:
+                    steps.remove(index)
+                if state == "index_success":
+                    index["conclusion"] = "success"
+                elif state == "marker_failed":
+                    marker["conclusion"] = "failure"
+                elif state == "index_unknown":
+                    index["conclusion"] = None
+                elif state == "index_incomplete":
+                    index["status"] = "in_progress"
+                elif state == "duplicate_index":
+                    steps.append(dict(index))
+                elif state == "duplicate_marker":
+                    steps.append(dict(marker))
+                elif state == "wrong_order":
+                    index["number"], marker["number"] = marker["number"], index["number"]
+                with self.subTest(conclusion=conclusion, state=state):
+                    eligible = state in {"both_skipped", "both_absent"}
+                    self.assertEqual(self.attempt(api)["status"], "one_fresh_automatic_run_requested"
+                                     if eligible else "latest_job_not_safe_for_recovery")
+                    self.assertEqual(api.posts, int(eligible))
+
     def test_explicit_header_requires_matching_completed_index_and_scoped_receipt(self):
         for state in ("complete", "index_gone_after_deadline", "index_gone_before_deadline",
                       "expired_index", "extra", "failed", "rerun_job", "other_revision"):
