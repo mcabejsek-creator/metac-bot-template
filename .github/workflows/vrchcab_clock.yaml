@@ -1,0 +1,22 @@
+name: Vrchcab external clock
+
+# The independent scheduler updates a timestamp on a dedicated branch only.
+# This job never reads that branch, takes inputs, uses secrets or dispatches.
+on:
+  push:
+    branches: [vrchcab-clock]
+    paths: [vrchcab-clock.txt]
+
+permissions: {}
+
+jobs:
+  signal:
+    if: >-
+      github.repository == 'mcabejsek-creator/metac-bot-template' &&
+      github.actor == 'mcabejsek-creator' &&
+      github.ref == 'refs/heads/vrchcab-clock' &&
+      github.run_attempt == 1 && !github.event.deleted && !github.event.forced
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo 'External clock received. Only main may evaluate a recovery.'

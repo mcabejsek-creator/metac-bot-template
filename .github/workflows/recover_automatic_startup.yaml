@@ -1,16 +1,17 @@
 name: Recover automatic forecast startup
 
 # Existing immediate jobless-startup recovery plus a bounded stalled-chain fallback.
-# This also needs working GitHub Actions/webhook delivery; it is not an
-# independent scheduler outside GitHub's failure domain.
+# A second clock can wake the same checks when native schedules are delayed.
+# GitHub Actions, event delivery and the API must still work.
 on:
   workflow_run:
     workflows:
       - "Vrchcab automatic tournament forecasts"
       - "Vrchcab hourly full backlog scan (GET only)"
       - "Review forecast quality and automatic operation"
+      - "Vrchcab external clock"
     types: [completed]
-    branches: [main]
+    branches: [main, vrchcab-clock]
   schedule:
     - cron: "11,41 * * * *"
 
@@ -56,13 +57,19 @@ jobs:
       github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
       (github.event_name == 'schedule' ||
         (github.event_name == 'workflow_run' &&
-         github.event.workflow_run.event == 'schedule' &&
-         github.event.workflow_run.head_branch == 'main' &&
          github.event.workflow_run.run_attempt == 1 &&
-         (github.event.workflow_run.path == '.github/workflows/readonly_backlog_hourly.yaml' ||
-          github.event.workflow_run.path == '.github/workflows/review_bot.yaml') &&
-         (github.event.workflow_run.conclusion == 'success' ||
-          github.event.workflow_run.conclusion == 'failure')))
+         github.event.workflow_run.head_repository.full_name == github.repository &&
+         ((github.event.workflow_run.event == 'schedule' &&
+           github.event.workflow_run.head_branch == 'main' &&
+           (github.event.workflow_run.path == '.github/workflows/readonly_backlog_hourly.yaml' ||
+            github.event.workflow_run.path == '.github/workflows/review_bot.yaml') &&
+           (github.event.workflow_run.conclusion == 'success' ||
+            github.event.workflow_run.conclusion == 'failure')) ||
+          (github.event.workflow_run.event == 'push' &&
+           github.event.workflow_run.head_branch == 'vrchcab-clock' &&
+           github.event.workflow_run.actor.login == 'mcabejsek-creator' &&
+           github.event.workflow_run.path == '.github/workflows/vrchcab_clock.yaml' &&
+           github.event.workflow_run.conclusion == 'success'))))
     runs-on: ubuntu-latest
     timeout-minutes: 7
     steps:

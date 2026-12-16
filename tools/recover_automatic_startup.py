@@ -23,6 +23,8 @@ ROOT = "https://api.github.com/repos/" + REPOSITORY
 WINDOW = timedelta(hours=1)
 MAX_STARTUP_FAILURES = 3
 STALE_AFTER = timedelta(minutes=45)
+CLOCK_PATH = ".github/workflows/vrchcab_clock.yaml"
+CLOCK_BRANCH = "vrchcab-clock"
 WAKE_PATHS = {
     ".github/workflows/readonly_backlog_hourly.yaml",
     ".github/workflows/review_bot.yaml",
@@ -229,8 +231,7 @@ def _wake_event(env, event):
         raise RecoveryUnavailable("Untrusted recovery wake event")
     source = event.get("workflow_run")
     if (not isinstance(source, dict) or type(source.get("id")) is not int
-            or source["id"] <= 0 or source.get("path") not in WAKE_PATHS
-            or source.get("event") != "schedule" or source.get("head_branch") != "main"
+            or source["id"] <= 0
             or type(source.get("run_attempt")) is not int or source["run_attempt"] != 1
             or source.get("status") != "completed"
             or source.get("conclusion") not in {"success", "failure"}
@@ -238,7 +239,18 @@ def _wake_event(env, event):
             or source["repository"].get("full_name") != REPOSITORY
             or not isinstance(source.get("head_repository"), dict)
             or source["head_repository"].get("full_name") != REPOSITORY):
-        raise RecoveryUnavailable("Wake source is not a trusted scheduled monitor")
+        raise RecoveryUnavailable("Untrusted wake source")
+    if (source.get("event") == "schedule" and source.get("head_branch") == "main"
+            and source.get("path") in WAKE_PATHS):
+        return
+    # A clock completion can only wake the main-branch inventory. Never load
+    # code, timestamps, artifacts, inputs or run identifiers from its branch.
+    if (source.get("event") == "push" and source.get("head_branch") == CLOCK_BRANCH
+            and source.get("path") == CLOCK_PATH and source.get("conclusion") == "success"
+            and isinstance(source.get("actor"), dict)
+            and source["actor"].get("login") == REPOSITORY.split("/")[0]):
+        return
+    raise RecoveryUnavailable("Untrusted wake source")
 
 
 def _workflow_id(workflow):

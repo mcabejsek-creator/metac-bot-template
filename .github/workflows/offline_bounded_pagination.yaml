@@ -40,6 +40,7 @@ on:
       - "tools/recover_automatic_startup.py"
       - "tests/test_recover_automatic_startup.py"
       - ".github/workflows/recover_automatic_startup.yaml"
+      - ".github/workflows/vrchcab_clock.yaml"
       - "automatic_one_selection.py"
       - "manual_next_candidate_preview.py"
       - "tests/test_manual_next_candidate_preview.py"
