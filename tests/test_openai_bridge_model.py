@@ -83,6 +83,27 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
     def model(self, role="default"):
         return bridge.OpenAiBridgeModel(self.client, role)
 
+    async def test_evidence_fit_uses_real_wire_size_before_any_reservation(self):
+        from fixed_search_research import _synthesis_prompt
+        model = self.model()
+        limit = model.max_serialized_prompt_bytes
+        self.assertEqual(len(bridge._payload("default", "x" * limit, None)[0]), bridge.MAX_REQUEST_BYTES)
+        with self.assertRaises(bridge.OpenAiBridgeModelError):
+            bridge._payload("default", "x" * (limit + 1), None)
+        phases = [{"phase": phase, "evidence": {"sources": [
+            {"url": "https://example.org/", "title": phase, "snippet": str(i) + 'ř🌍"\\\n' * 500}
+            for i in range(10)]}} for phase in ("initial", "fact-check")]
+        full = _synthesis_prompt("Criteria.\n\n", phases, None)
+        with self.assertRaises(bridge.OpenAiBridgeModelError):
+            bridge._payload("default", full, None)
+        fitted = _synthesis_prompt("Criteria.\n\n", phases, limit)
+        self.assertEqual(self.storage.state["requests"], {})
+        self.assertEqual(self.posts, [])
+        await model.invoke(fitted)
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(len(self.storage.state["requests"]), 1)
+        self.assertEqual(self.posts[0][0]["messages"][0]["content"], fitted)
+
     async def test_all_three_roles_have_one_durable_reservation_per_post_and_safe_metadata(self):
         from forecasting_tools.ai_models.resource_managers.monetary_cost_manager import MonetaryCostManager
 

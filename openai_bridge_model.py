@@ -361,6 +361,12 @@ class OpenAiBridgeModel(GeneralLlm):
         self._bridge_client = client
         self._bridge_role = role
 
+    @property
+    def max_serialized_prompt_bytes(self) -> int:
+        """Room for JSON-escaped content in a single user message, excluding quotes."""
+        example, *_ = _payload(self._bridge_role, "x", None)
+        return MAX_REQUEST_BYTES - (len(example) - 1)
+
     async def invoke(self, prompt, system_prompt=None, **kwargs) -> str:
         if kwargs:
             error = OpenAiBridgeModelError("openai_bridge_parameter_denied")
