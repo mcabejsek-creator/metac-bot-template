@@ -547,6 +547,44 @@ class BridgeStorageTests(GitHubTestCase):
                     budget.assert_publishable(10)
                 self.assertEqual(self.sidecar_calls_since(start), ["GET", "GET"])
 
+    def test_lost_completion_ack_quarantines_only_its_post_with_exact_remote_settlement(self):
+        self.storage.initialize_once()
+        budget = self.budget()
+        first = budget.reserve(10, DIGEST, "gpt-4.1", 92_232, 8_192)
+        budget.authorize_send(first)
+        self.server.lose_ack = "after"
+        with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
+            budget.complete(first, {"input_tokens": 10, "output_tokens": 5})
+
+        state, _ = self.storage.load()
+        for defect in ("missing", "different"):
+            conflicted = copy.deepcopy(state)
+            if defect == "missing":
+                del conflicted["requests"][first.request_id]
+            else:
+                conflicted["requests"][first.request_id]["request_digest"] = "b" * 64
+            self.server.stale_reads.append(self.codec.encode(json.dumps(conflicted).encode(), bridge.RESOURCE))
+            start = len(self.server.calls)
+            with self.subTest(defect=defect), self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
+                budget.reserve(11, DIGEST, "gpt-4.1", 92_232, 8_192)
+            self.assertEqual(self.sidecar_calls_since(start), ["GET"])
+
+        other = budget.reserve(11, DIGEST, "gpt-4.1", 92_232, 8_192)
+        budget.authorize_send(other)
+        budget.complete(other, {"input_tokens": 10, "output_tokens": 5})
+        budget.assert_publishable(11)
+        summary = budget.preflight()
+        self.assertEqual(summary["blocked_post_ids"], [10])
+        self.assertEqual(Decimal(summary["accounted_usd"]), Decimal("0.000144"))
+        start = len(self.server.calls)
+        for action in (lambda: budget.preflight(10), lambda: budget.assert_publishable(10),
+                       lambda: budget.reserve(10, DIGEST, "gpt-4.1", 92_232, 8_192),
+                       lambda: budget.authorize_send(first),
+                       lambda: budget.complete(first, {"input_tokens": 10, "output_tokens": 5})):
+            with self.assertRaises(bridge.OpenAIBridgeRequestUncertain):
+                action()
+        self.assertEqual(self.server.calls[start:], [])
+
     def test_lost_terminal_ack_stays_blocked_even_if_remote_blob_is_complete(self):
         self.storage.initialize_once()
         budget = self.budget()

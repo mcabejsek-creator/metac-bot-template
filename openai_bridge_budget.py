@@ -390,7 +390,7 @@ class OpenAIBridgeBudget:
         if post_id in self._abandoned_posts:
             raise OpenAIBridgeRequestUncertain("Bridge request outcome is uncertain; this post cannot continue")
 
-    def _load(self, *, require_active=True, overview=False):
+    def _load(self, *, require_active=True):
         for attempt in range(2):
             current = self.ensure_active() if require_active else self._current()
             try:
@@ -401,13 +401,15 @@ class OpenAIBridgeBudget:
                 raise OpenAIBridgeBudgetUnavailable("Bridge ledger read was not acknowledged") from None
             allowance, blocked = _validate_state(state, current=current)
             rows = state["requests"]
-            # The read-only overview may observe the exact completion whose
-            # acknowledgement was lost. Its post stays locally quarantined.
+            # Other posts can use an independently read exact settlement
+            # despite its lost write acknowledgement. The original post
+            # stays quarantined at every admission and publication gate.
             if all(request_id in rows and (
                     rows[request_id] == self._completed.get(request_id, reserved)
-                    or (overview and request_id in self._unacknowledged_completions
+                    or (handle.post_id in self._abandoned_posts
+                        and request_id in self._unacknowledged_completions
                         and rows[request_id] == self._unacknowledged_completions[request_id]))
-                   for request_id, (_, reserved) in self._issued.items()):
+                   for request_id, (handle, reserved) in self._issued.items()):
                 return state, sha, current, allowance, blocked
             # A matching revision and full payload prove that this process
             # already replaced this exact snapshot. It cannot grant a permit.
@@ -421,7 +423,7 @@ class OpenAIBridgeBudget:
         if post_id is not None:
             self._require_clean_post(post_id)
         with self._io_lock:
-            _, _, _, allowance, blocked = self._load(overview=post_id is None)
+            _, _, _, allowance, blocked = self._load()
             blocked |= self._abandoned_posts
             if post_id is not None and post_id in blocked:
                 raise OpenAIBridgeRequestUncertain("Bridge post has an unfinished model request; no resend")
