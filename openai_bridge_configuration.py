@@ -1,4 +1,4 @@
-"""Explicit, dormant configuration for the bounded December OpenAI bridge.
+"""Explicit configuration for the bounded December OpenAI bridge.
 
 No fallback is selected automatically. An available key, an exhausted donation,
 or a successful idle run never authorizes switching the funding source.
@@ -71,7 +71,7 @@ sidecar remains a hard error. Initialization is idempotent for intact state.
     from decimal import Decimal
     from fixed_search_research import PHASES
     from openai_bridge_budget import (
-        ENDS_AT, MIN_PRIMARY_REQUEST_RESERVE_USD,
+        ENDS_AT, MIN_PRIMARY_WITH_MARGIN_USD,
         OpenAIBridgeBudgetExhausted, OpenAIBridgeExpired,
     )
 
@@ -79,10 +79,9 @@ sidecar remains a hard error. Initialization is idempotent for intact state.
         raise OpenAIBridgeExpired("OpenAI credit bridge authorization expired")
     bridge.budget.storage.initialize_once()
     status = bridge.budget.preflight()
-    # Each phase needs both planning and synthesis. Avoid paying for another
-    # plan when even the minimal four calls cannot fit the remaining allowance.
+    # Keep a conservative start threshold for both planning/synthesis pairs.
     # This is only an early stop. Every POST still needs its own full reservation.
-    if Decimal(status["remaining_usd"]) < len(PHASES) * 2 * MIN_PRIMARY_REQUEST_RESERVE_USD:
+    if Decimal(status["admission_room_usd"]) < len(PHASES) * 2 * MIN_PRIMARY_WITH_MARGIN_USD:
         raise OpenAIBridgeBudgetExhausted("Insufficient allowance to start both research phases")
     return status
 
@@ -120,7 +119,7 @@ def record_openai_bridge_pause(error, *, environ=None):
             with open(summary_path, "a", encoding="utf-8") as summary:
                 summary.write("## Forecasting paused: bounded OpenAI funding\n\n"
                               "Reason: " + reason + ".\n\n"
-                              "Lifetime conservative reservation limit: USD "
+                              "Lifetime allowance including the usage margin: USD "
                               + str(TOTAL_BUDGET_USD) + ". No automatic reset or provider fallback.\n\n"
                               "This is an application allowance, not a live grant-balance check.\n")
         print("::warning title=Forecast funding paused::The bounded OpenAI funding allowance is unavailable; no successor requested.")

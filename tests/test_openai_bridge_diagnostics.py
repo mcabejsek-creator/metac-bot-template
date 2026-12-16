@@ -151,10 +151,11 @@ class OpenAIBridgeDiagnosticTests(OfflineTestCase):
                 else:
                     # Exhaust the real lifetime allowance with acknowledged
                     # synthetic receipts, independently of the model transport.
-                    for post_id in range(1, 41):
-                        handle = client.budget.reserve(post_id, "a" * 64, "gpt-4.1", 92_232, 8_192)
+                    for post_id in range(1, 35):
+                        bound = 92_232 if post_id <= 33 else 8_898
+                        handle = client.budget.reserve(post_id, "a" * 64, "gpt-4.1", bound, 8_192)
                         client.budget.authorize_send(handle)
-                        client.budget.complete(handle, {"input_tokens": 10, "output_tokens": 5})
+                        client.budget.complete(handle, {"input_tokens": bound, "output_tokens": 8_192})
                     expected = OpenAIBridgeBudgetExhausted
                     category = "budget_exhausted"
                 before = len(storage.state["requests"])

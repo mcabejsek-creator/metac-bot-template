@@ -124,6 +124,7 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
         reserved = sum(Decimal(row["reserved_usd"]) for row in self.storage.state["requests"].values())
         self.assertGreater(reserved, expected)
         self.assertEqual(Decimal(self.budget.preflight()["reserved_usd"]), reserved)
+        self.assertEqual(Decimal(self.budget.preflight()["accounted_usd"]), expected * Decimal("1.20"))
         for request, headers in self.posts:
             self.assertEqual(request["n"], 1)
             self.assertFalse(request["stream"])
@@ -337,6 +338,9 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
         changed = completion()
         changed["usage"]["prompt_tokens"] = True
         cases.append(changed)
+        for prompt, answer in ((0, 10), (30, 0), (0, 0)):
+            cases.append(completion(usage={"prompt_tokens": prompt, "completion_tokens": answer,
+                                           "total_tokens": prompt + answer}))
         changed = completion()
         changed["service_tier"] = "priority"
         cases.append(changed)

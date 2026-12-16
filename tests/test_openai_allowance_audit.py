@@ -66,8 +66,12 @@ class AllowanceAuditTests(unittest.TestCase):
             result = audit.audit_store(store, current=NOW)
         self.assertEqual((result["requests"], result["completed_requests"], result["unfinished_requests"]), (4, 3, 1))
         self.assertEqual(Decimal(result["reserved_usd"]), Decimal("0.519968"))
-        self.assertEqual(Decimal(result["remaining_usd"]), Decimal("9.480032"))
         self.assertEqual(Decimal(result["completed_receipt_estimate_usd"]), Decimal("0.0001245"))
+        self.assertEqual(Decimal(result["completed_margin_usd"]), Decimal("0.0000249"))
+        self.assertEqual(Decimal(result["unfinished_reserved_usd"]), Decimal("0.009984"))
+        self.assertEqual(Decimal(result["accounted_usd"]), Decimal("0.0101334"))
+        self.assertEqual(Decimal(result["remaining_usd"]), Decimal("9.9898666"))
+        self.assertEqual(Decimal(result["admission_room_usd"]), Decimal("9.9878698"))
         self.assertEqual(result["blocked_post_count"], 1)
         self.assertTrue(result["focus_post"]["blocked_by_unfinished_reservation"])
         self.assertEqual(result["focus_post"]["unfinished_by_model"], {"gpt-4.1": 0, "gpt-4o-mini": 1})
@@ -115,19 +119,39 @@ class AllowanceAuditTests(unittest.TestCase):
                 self.assertLessEqual(len(server.calls), 4)
                 self.assertTrue(all(method == "GET" for method, _ in server.calls))
 
-    def test_expired_exhausted_campaign_can_be_audited_without_resetting_it(self):
+    def test_audit_and_preflight_agree_even_when_historical_bounds_exceed_cap(self):
         memory = MemoryStorage()
         ledger = budget.OpenAIBridgeBudget(memory, clock=lambda: NOW)
-        for post in range(1, 41):
+        for post in range(1, 42):
             handle = ledger.reserve(post, DIGEST, "gpt-4.1", 92_232, 8_192)
             ledger.authorize_send(handle)
             ledger.complete(handle, {"input_tokens": 10, "output_tokens": 5})
         store, server, _ = self.store(memory.state)
         before = copy.deepcopy(server.files)
+        live = audit.audit_store(store, current=NOW)
+        status = ledger.preflight()
+        for field in ("accounted_usd", "remaining_usd", "admission_room_usd", "reserved_usd"):
+            self.assertEqual(status[field], live[field])
+        self.assertEqual(Decimal(live["reserved_usd"]), Decimal("10.25"))
+        self.assertEqual(Decimal(live["remaining_usd"]), Decimal("9.997048"))
+        self.assertEqual(server.files, before)
+
+    def test_expired_exhausted_campaign_can_be_audited_without_resetting_it(self):
+        memory = MemoryStorage()
+        ledger = budget.OpenAIBridgeBudget(memory, clock=lambda: NOW)
+        for post in range(1, 35):
+            bound = 92_232 if post <= 33 else 8_898
+            handle = ledger.reserve(post, DIGEST, "gpt-4.1", bound, 8_192)
+            ledger.authorize_send(handle)
+            ledger.complete(handle, {"input_tokens": bound, "output_tokens": 8_192})
+        with self.assertRaises(budget.OpenAIBridgeBudgetExhausted):
+            ledger.preflight()
+        store, server, _ = self.store(memory.state)
+        before = copy.deepcopy(server.files)
         result = audit.audit_store(store, current=budget.ENDS_AT + timedelta(seconds=1))
         self.assertTrue(result["campaign_expired"])
-        self.assertEqual(Decimal(result["reserved_usd"]), Decimal("10"))
-        self.assertEqual(Decimal(result["remaining_usd"]), 0)
+        self.assertEqual(Decimal(result["accounted_usd"]), Decimal("9.9999984"))
+        self.assertEqual(Decimal(result["remaining_usd"]), Decimal("0.0000016"))
         self.assertFalse(result["focus_post"]["seen_in_ledger"])
         self.assertEqual(server.files, before)
 

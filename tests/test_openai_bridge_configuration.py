@@ -117,12 +117,12 @@ class OpenAIBridgeConfigurationTests(OfflineTestCase):
         bridge = Mock()
         with patch("openai_bridge_configuration.datetime") as clock:
             clock.now.return_value = datetime(2026, 12, 16, tzinfo=timezone.utc)
-            for remaining in ("0.15356605", "0.27033599"):
-                bridge.budget.preflight.return_value = {"remaining_usd": remaining}
+            for remaining in ("0.15356605", "0.27033599", "0.32440319"):
+                bridge.budget.preflight.return_value = {"remaining_usd": "0.50", "admission_room_usd": remaining}
                 with self.subTest(remaining=remaining), self.assertRaises(OpenAIBridgeBudgetExhausted):
                     prepare_openai_bridge(bridge)
-            bridge.budget.preflight.return_value = {"remaining_usd": "0.270336"}
-            self.assertEqual(prepare_openai_bridge(bridge)["remaining_usd"], "0.270336")
+            bridge.budget.preflight.return_value = {"admission_room_usd": "0.3244032"}
+            self.assertEqual(prepare_openai_bridge(bridge)["admission_room_usd"], "0.3244032")
         bridge.budget.reserve.assert_not_called()
         bridge.request.assert_not_called()
 

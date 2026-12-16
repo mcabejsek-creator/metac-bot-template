@@ -41,7 +41,7 @@ narrow direct adapter and persistent reservation manager.
 ## Fixed policy
 
 - Campaign: `openai-credit-bridge-20261214-v1`.
-- Maximum lifetime conservative reservations: **USD 10.00**.
+- The lifetime limit remains **USD 10.00** from the original promotion.
 - No daily, weekly, monthly, process-restart, or year-change reset.
 - No new request on or after **2027-01-09 00:00 UTC**.
 - GPT-4.1: temperature 0.3, at most 8,192 output tokens.
@@ -52,12 +52,24 @@ narrow direct adapter and persistent reservation manager.
 - Standard service tier, one completion, no tools, streaming, redirects,
   background jobs, configurable endpoints, SDK retries, or provider fallback.
 - Every actual HTTP POST receives its own acknowledged reservation first.
-  Successful responses record usage but **do not refund** the reservation.
+  Until a valid receipt is durably recorded, the full bound stays in force.
 
-The allowance is deliberately conservative and can run out before actual billed
-usage reaches USD 10. Returned usage is a diagnostic estimate, not an invoice or
-an independent grant-balance observation. No code can identify which particular
-organization credit paid a request merely from its completion response.
+On 2026-12-16 the owner approved counting confirmed usage with a 20% safety
+margin across the existing campaign. Each read validates every original bound
+and receipt at the fixed uncached rates. No rows are rewritten or discarded.
+Missing or inconsistent receipt data on a completed row blocks further use.
+
+- `reserved_usd` sums historical bounds and can exceed USD 10.
+- `accounted_usd` counts 120% of confirmed usage plus 100% of outstanding
+  bounds. Subtracting it from USD 10 gives `remaining_usd`.
+- `admission_room_usd` also protects the possible 20% margin on all outstanding
+  calls. Each new call must fit at 120% of its full bound, even if all other
+  requests settle at their maximum. Research starts only if at least four
+  minimum primary calls fit with their margins.
+
+These are application estimates. Only the provider can report actual billing
+and the grant balance. An older reader may reject historical bounds above
+USD 10. Keep the ledger intact even if the source is disabled or rolled back.
 
 ## Persistence and failure behavior
 
@@ -83,7 +95,7 @@ partially generated report after it catches a model or summarizer failure.
 The fresh-report boundary also rejects recorded generation errors, including
 parser-validation exhaustion after otherwise successful HTTP requests. An
 intermediate formatting retry that eventually succeeds is still permitted and
-each of its requests retains its reservation. This extra completeness rule is
+each of its requests is accounted for separately. This extra completeness rule is
 specific to the OpenAI route; existing sponsored-route behavior is unchanged.
 Confirmed or uncertain Metaculus POSTs retain their existing recovery rules.
 
@@ -107,7 +119,7 @@ Generic model request failures now include only fixed phase and exception-catego
 labels. These distinguish reservation, transport and completion-checkpoint errors
 without publishing exception text, URLs, response bodies, prompts or credentials.
 Existing explicit response errors and cancellation behavior are unchanged. The
-same failure latch, single-POST rule and permanent reservation policy still apply.
+same failure latch, single-POST rule and full hold for uncertain calls still apply.
 These additions improve future evidence; they cannot reconstruct an exception
 discarded by an earlier deployed version. A completed receipt does not prove a
 published forecast, and an unfinished reservation does not prove a billed call.
@@ -163,12 +175,12 @@ CI and external review are separate release gates recorded on the pull request.
 The parser-publication regression was observed failing on the original
 candidate, then passing with the report-error guard. It runs the installed SDK
 with one exhausted parser and one surviving estimate while every mocked HTTP
-request completes and remains reserved. A companion test permits a recovered
+request completes and remains recorded. A companion test permits a recovered
 formatting retry and confirms frozen-report recovery cannot repeat publication.
 
 ## Pricing and platform references
 
-Prices checked against the official model pages on 2026-12-14:
+Prices were checked against the official model pages on 2026-12-16.
 
 | Model | Input USD / million tokens | Output USD / million tokens |
 |---|---:|---:|
