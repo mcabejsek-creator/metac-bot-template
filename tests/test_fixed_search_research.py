@@ -452,6 +452,62 @@ class HelperTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(storage.state["requests"]), {"10:initial", "10:fact-check"})
         self.assertTrue(all(row["state"] == "complete" for row in storage.state["requests"].values()))
 
+    async def test_threshold_count_requires_coverage_and_preserves_partial_rows(self):
+        storage, calls, prompts = MemoryStorage(), [], []
+        partial = {"title": "Official regional table", "url": "https://example.org/regions",
+                   "snippet": "Period A: North 12, East 10, national average 11. Two of four regions shown.",
+                   "date": "2031-06-01"}
+        additional = {"title": "Official continuation", "url": "https://example.org/regions",
+                      "snippet": "Period A: East 10, South 8. Period B: West 15. Period A West is not shown.",
+                      "date": "2031-06-01"}
+        responses = iter([{"id": "initial", "results": [partial]},
+                          {"id": "check", "results": [additional]}])
+        planned = [["official regional threshold count", "regional historical table"],
+                   ["period A full regional table"]]
+        final = "At least two of four distinct regions qualify in period A; the full count is unknown."
+        answers = iter([json.dumps(planned[0]), "Draft: exactly two regions qualify.",
+                        json.dumps(planned[1]), final])
+
+        def transport(queries, key):
+            calls.append(queries)
+            return copy.deepcopy(next(responses))
+
+        client = FixedSearchClient(storage, "fake-key", clock=lambda: NOW, transport=transport)
+
+        class Model:
+            async def invoke(self, prompt):
+                prompts.append(prompt)
+                return next(answers)
+
+        class Bot:
+            _fixed_search_client = client
+            def get_llm(self, purpose): return Model()
+            async def _run_blocking(self, function, *args, _timeout=None):
+                return function(*args)
+
+        question = "How many of four regions will report at least 10 units in period C?"
+        result = await fixed_search_research(Bot(), types.SimpleNamespace(id_of_post=10), question)
+        # Test evidence and prompt plumbing, not live model behavior.
+        self.assertEqual(result, final)
+        self.assertEqual(calls, planned)
+        self.assertEqual(len(prompts), 4)
+        self.assertEqual(client.remaining_usd(), Decimal("4.990"))
+        for planner in (prompts[0], prompts[2]):
+            self.assertIn("authoritative count or the underlying entity-level rows", planner)
+            self.assertIn("total number of eligible entities", planner)
+        for synthesis in (prompts[1], prompts[3]):
+            self.assertIn("tally distinct qualifying entities", synthesis)
+            self.assertIn("inclusive/exclusive threshold", synthesis)
+            self.assertIn("partial rows do not establish an exhaustive count", synthesis)
+            self.assertIn("do not treat unlisted entities", synthesis)
+            self.assertIn("state a supported lower bound", synthesis)
+            self.assertIn("does not require enumerating rows", synthesis)
+        evidence = json.loads(prompts[-1].split("\n\n")[-1])
+        self.assertEqual(evidence["searches"][0]["evidence"]["sources"], [partial])
+        self.assertEqual(evidence["searches"][1]["evidence"]["sources"], [additional])
+        self.assertEqual(set(storage.state["requests"]), {"10:initial", "10:fact-check"})
+        self.assertTrue(all(row["state"] == "complete" for row in storage.state["requests"].values()))
+
     async def test_two_searches_and_sponsored_synthesis(self):
         storage, calls, prompts = MemoryStorage(), [], []
         client = FixedSearchClient(storage, "fake-key", clock=lambda: NOW,
